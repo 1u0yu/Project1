@@ -1,7 +1,7 @@
 # 素笺（Sujian）桌面便签应用 — 设计文档
 
 - 日期：2026-12-16
-- 状态：待评审
+- 状态：已实现（见文末「实现备注」）
 - 参考项目：[Achilng/floral-notepaper](https://github.com/Achilng/floral-notepaper)（花笺，仅借鉴其技术路线与视觉气质，不复制其代码）
 
 ## 1. 目标与范围
@@ -170,3 +170,16 @@ Project_0/
 - Rust 工具链（rustup）
 - Windows：Visual Studio C++ Build Tools + WebView2（Windows 11 已内置）
 - 命令：`npm install` → `npm run tauri dev` / `npm run tauri build`
+
+## 10. 实现备注（2026-12-16）
+
+实现时与上文略有出入或补充的细节：
+
+- **拖入图片**：Windows/Linux 上 WebView2/WebKitGTK 的拖放由 Tauri 接管（`dragDropEnabled: true`），前端收不到 HTML5 `drop` 事件；改为订阅 Tauri 的 `onDragDropEvent`，拿到文件路径后调用 `notes_import_image` 拷贝到 `assets/<id>/`。`MainWindow` 与 `QuickNote` 在编辑态接收拖放。粘贴截图与工具栏选图仍走 `notes_save_image_bytes`（raw payload 直传）。
+- **搜索**：为避免「只取元数据」原则被破坏，新增后端命令 `notes_search(query)` 在 Rust 侧扫描标题/标签/正文，只返回命中的 id 集合；前端输入 180ms 防抖后刷新筛选。
+- **快捷便签**：窗口首次通过 `Ctrl+Space` 创建（`label = "quick"`）；再次呼出若当前仍是空白便签则复用，否则新建。空便签在收起或卸载时自动删除（删除事件带 `source: "quick"`，快捷便签自身忽略，避免误判为外部删除而重建）。
+- **磁贴**：`label = "tile-<noteId>"`，创建时从 `tiles.json` 恢复位置/大小；移动/缩放事件节流 300ms 写回，关闭时再保存一次。删除便签时后端同步关闭对应磁贴。
+- **设置**：`settings_set` 先尝试重新注册全局快捷键，注册失败则回滚并返回错误（界面 Toast 提示），保证内存状态与磁盘一致；变更成功后广播 `settings-changed` 给所有窗口。
+- **退出**：托盘「退出」或关闭到托盘关闭时，后端发 `flush-and-quit` 让各窗口立即落盘，1.2s 后退出兜底。
+- **命令清单变化**：`notes_create` 增加 `source` 参数；`notes_save` 改为 `notes_save(id, patch, source)`；新增 `notes_search`、`notes_import_image`；移除未使用的 `close_tile_window` / `toggle_quick_window` / `show_main_window` / `quit_app`（窗口命令仅保留 `open_tile_window`、`hide_quick_window`、`quit_now`）。
+- **测试现状**：后端 `cargo test --lib` 20 项通过；前端 `vitest run` 38 项通过；`tsc --noEmit` 与 `vite build` 通过（MarkdownPreview 独立 chunk 约 174 KB，主 chunk 约 277 KB）。沙箱内用 Xvfb + 真实 Tauri 二进制做了界面冒烟：主窗口 CRUD/自动保存/预览切换/设置弹窗/深色模式、全局快捷键呼出快捷便签与空便签清理、磁贴窗口、图片 asset 协议加载、删除确认均已验证；Windows 上的打包、托盘点击、真实窗口焦点/快捷键需在本机 `npm run tauri dev` 复验。

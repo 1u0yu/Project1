@@ -1,0 +1,867 @@
+//! 便签、图片、导入导出的存储逻辑。
+//!
+//! 数据目录结构：
+//! ```text
+//! <data_dir>/
+//! ├── notes/<note-id>.json   每条便签一个文件
+//! └── assets/<note-id>/      该便签的图片（uuid 命名）
+//! ```
+//!
+//! 本模块不依赖 Tauri（只用到 tauri::AppError 同构的错误类型），可用 `cargo test` 直接测试。
+
+use crate::error::AppError;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub const NOTES_DIR: &str = "notes";
+pub const ASSETS_DIR: &str = "assets";
+const PREVIEW_LIMIT: usize = 120;
+
+/// 列表接口返回的便签元数据（不含正文）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteMeta {
+    pub id: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub preview: String,
+    pub word_count: usize,
+}
+
+/// 完整便签。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub created_at: i64,
+    /// 毫秒时间戳
+    pub updated_at: i64,
+}
+
+impl Note {
+    fn new() -> Self {
+        let now = now_ms();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: String::new(),
+            content: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn meta(&self) -> NoteMeta {
+        NoteMeta {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            tags: self.tags.clone(),
+            pinned: self.pinned,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            preview: make_preview(&self.content),
+            word_count: count_words(&self.content),
+        }
+    }
+}
+
+/// 保存时的局部更新：字段为 None 表示保持不变。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotePatch {
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub pinned: Option<bool>,
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 生成列表摘要：去掉 Markdown 图片/链接语法与常见标记，压缩空白后截断。
+pub fn make_preview(content: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for line in content.lines() {
+        let stripped = strip_inline_markdown(line.trim());
+        let stripped = stripped.trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        total += stripped.chars().count() + 1;
+        parts.push(stripped.to_string());
+        if total >= PREVIEW_LIMIT {
+            break;
+        }
+    }
+    let collapsed = parts.join(" ");
+    let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > PREVIEW_LIMIT {
+        let cut: String = collapsed.chars().take(PREVIEW_LIMIT).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        collapsed
+    }
+}
+
+/// 去掉行首的标题/引用/列表标记，以及行内的图片、链接、强调语法。
+fn strip_inline_markdown(line: &str) -> String {
+    let mut text = line
+        .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*' | '+' | ' '))
+        .trim();
+    // 有序列表前缀 "1. "
+    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let rest = &text[digits.len()..];
+        if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            text = after.trim();
+        }
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // 图片 ![alt](src) 整段丢弃；链接 [text](url) 只保留 text
+        let is_image = chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[';
+        if is_image || chars[i] == '[' {
+            let open = if is_image { i + 1 } else { i };
+            if let Some((text_part, next)) = parse_inline_link(&chars, open) {
+                if !is_image {
+                    out.push_str(&text_part);
+                }
+                i = next;
+                continue;
+            }
+        }
+        if chars[i] == '`' || chars[i] == '*' || (chars[i] == '_' && is_marker_edge(&chars, i)) {
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `chars[open]` 为 `[`，解析 `[text](url)` 结构，返回 (text, 结束位置之后的下标)。
+fn parse_inline_link(chars: &[char], open: usize) -> Option<(String, usize)> {
+    let mut depth = 0usize;
+    let mut close_bracket = None;
+    for (idx, c) in chars.iter().enumerate().skip(open) {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_bracket = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_bracket = close_bracket?;
+    if chars.get(close_bracket + 1) != Some(&'(') {
+        return None;
+    }
+    let mut paren = 0usize;
+    let mut close_paren = None;
+    for (idx, c) in chars.iter().enumerate().skip(close_bracket + 1) {
+        match c {
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren == 0 {
+                    close_paren = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
+    let text_part: String = chars[open + 1..close_bracket].iter().collect();
+    Some((text_part, close_paren + 1))
+}
+
+/// 下划线只在单词边界处当作强调标记，避免拆掉 snake_case 这类标识符。
+fn is_marker_edge(chars: &[char], i: usize) -> bool {
+    let prev_word = i > 0 && chars[i - 1].is_alphanumeric();
+    let next_word = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
+    !(prev_word && next_word)
+}
+
+/// 字数统计：中日韩字符逐字计数，拉丁文按空白分词计数。
+pub fn count_words(content: &str) -> usize {
+    let mut count = 0;
+    let mut in_word = false;
+    for c in content.chars() {
+        if c.is_whitespace() {
+            in_word = false;
+        } else if is_cjk(c) {
+            count += 1;
+            in_word = false;
+        } else if !in_word {
+            count += 1;
+            in_word = true;
+        }
+    }
+    count
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0x3040..=0x30FF |
+        0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteStore {
+    data_dir: PathBuf,
+}
+
+impl NoteStore {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn notes_dir(&self) -> PathBuf {
+        self.data_dir.join(NOTES_DIR)
+    }
+
+    pub fn assets_dir(&self) -> PathBuf {
+        self.data_dir.join(ASSETS_DIR)
+    }
+
+    pub fn note_assets_dir(&self, id: &str) -> PathBuf {
+        self.assets_dir().join(safe_id(id))
+    }
+
+    fn note_path(&self, id: &str) -> PathBuf {
+        self.notes_dir().join(format!("{}.json", safe_id(id)))
+    }
+
+    /// 列表：只读元数据，按置顶优先、最近更新在前排序。
+    pub fn list(&self) -> Result<Vec<NoteMeta>, AppError> {
+        let dir = self.notes_dir();
+        let mut metas = Vec::new();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Ok(metas);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            match read_note_file(&path) {
+                Some(note) => metas.push(note.meta()),
+                None => continue, // 损坏文件跳过，不阻塞其余便签
+            }
+        }
+        metas.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        Ok(metas)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Note, AppError> {
+        read_note_file(&self.note_path(id)).ok_or_else(|| AppError::not_found(id))
+    }
+
+    /// 全文搜索（标题、标签、正文，忽略大小写），只返回命中的便签 id。
+    pub fn search(&self, query: &str) -> Result<Vec<String>, AppError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(entries) = fs::read_dir(self.notes_dir()) else {
+            return Ok(Vec::new());
+        };
+        let mut ids = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(note) = read_note_file(&path) else {
+                continue;
+            };
+            let hit = note.title.to_lowercase().contains(&needle)
+                || note.content.to_lowercase().contains(&needle)
+                || note.tags.iter().any(|tag| tag.to_lowercase().contains(&needle));
+            if hit {
+                ids.push(note.id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn create(&self) -> Result<Note, AppError> {
+        fs::create_dir_all(self.notes_dir())?;
+        let note = Note::new();
+        write_note_file(&self.note_path(&note.id), &note)?;
+        Ok(note)
+    }
+
+    pub fn save(&self, id: &str, patch: NotePatch) -> Result<NoteMeta, AppError> {
+        let mut note = self.get(id)?;
+        if let Some(title) = patch.title {
+            note.title = title;
+        }
+        if let Some(content) = patch.content {
+            note.content = content;
+        }
+        if let Some(tags) = patch.tags {
+            note.tags = normalize_tags(tags);
+        }
+        if let Some(pinned) = patch.pinned {
+            note.pinned = pinned;
+        }
+        note.updated_at = now_ms();
+        write_note_file(&self.note_path(id), &note)?;
+        Ok(note.meta())
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), AppError> {
+        let path = self.note_path(id);
+        if !path.exists() {
+            return Err(AppError::not_found(id));
+        }
+        fs::remove_file(path)?;
+        let assets = self.note_assets_dir(id);
+        if assets.exists() {
+            fs::remove_dir_all(assets)?;
+        }
+        Ok(())
+    }
+
+    /// 保存图片字节到 `assets/<note-id>/<uuid>.<ext>`，返回 Markdown 可用的相对路径。
+    pub fn save_image_bytes(&self, note_id: &str, bytes: &[u8], ext: &str) -> Result<String, AppError> {
+        let ext = normalize_image_ext(ext).ok_or_else(|| AppError::new("image", "不支持的图片格式"))?;
+        if bytes.is_empty() {
+            return Err(AppError::new("image", "图片内容为空"));
+        }
+        let dir = self.note_assets_dir(note_id);
+        fs::create_dir_all(&dir)?;
+        // 先确认便签存在（不存在的 id 不允许写图片）
+        if !self.note_path(note_id).exists() {
+            return Err(AppError::not_found(note_id));
+        }
+        let file_name = format!("{}.{}", Uuid::new_v4(), ext);
+        fs::write(dir.join(&file_name), bytes)?;
+        Ok(format!("{}/{}/{}", ASSETS_DIR, safe_id(note_id), file_name))
+    }
+
+    /// 从本地路径拷贝图片（拖入文件、本地选图、导入 Markdown 时使用）。
+    pub fn import_image(&self, note_id: &str, source: &Path) -> Result<String, AppError> {
+        if !self.note_path(note_id).exists() {
+            return Err(AppError::not_found(note_id));
+        }
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(normalize_image_ext)
+            .ok_or_else(|| AppError::new("image", "不支持的图片格式"))?;
+        let bytes = fs::read(source)?;
+        self.save_image_bytes(note_id, &bytes, &ext)
+    }
+
+    /// 导入 `.md` 文件为一条新便签：正文原样保存；若同目录存在相对路径引用的图片，
+    /// 一并拷贝到该便签的 assets 目录并重写链接。
+    pub fn import_markdown(&self, source: &Path) -> Result<Note, AppError> {
+        let text = fs::read_to_string(source)
+            .map_err(|e| AppError::new("io", format!("无法读取文件：{e}")))?;
+        fs::create_dir_all(self.notes_dir())?;
+
+        // 标题优先取文件名，若正文第一个标题存在也可保留在正文里
+        let title = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("导入的便签")
+            .to_string();
+
+        let mut note = Note::new();
+        note.title = title;
+        // 先落盘再处理图片：import_image 会校验便签是否存在
+        write_note_file(&self.note_path(&note.id), &note)?;
+        let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
+        note.content = self.rewrite_imported_images(&note.id, &text, base_dir)?;
+        write_note_file(&self.note_path(&note.id), &note)?;
+        Ok(note)
+    }
+
+    fn rewrite_imported_images(
+        &self,
+        note_id: &str,
+        content: &str,
+        base_dir: &Path,
+    ) -> Result<String, AppError> {
+        let mut out = String::with_capacity(content.len());
+        let mut rest = content;
+        while let Some(start) = find_image_start(rest) {
+            let (prefix, after_marker) = rest.split_at(start);
+            out.push_str(prefix);
+            let Some(close_bracket) = after_marker.find(']') else {
+                out.push_str(after_marker);
+                return Ok(out);
+            };
+            let alt = &after_marker[2..close_bracket];
+            let after_bracket = &after_marker[close_bracket + 1..];
+            if !after_bracket.starts_with('(') {
+                out.push_str(&after_marker[..close_bracket + 1]);
+                rest = after_bracket;
+                continue;
+            }
+            let Some(end_paren) = after_bracket.find(')') else {
+                out.push_str(after_marker);
+                return Ok(out);
+            };
+            let raw_src = after_bracket[1..end_paren].trim().trim_matches(['<', '>']);
+            let (src_part, title_part) = split_src_title(raw_src);
+            let is_local = !src_part.starts_with("http://")
+                && !src_part.starts_with("https://")
+                && !src_part.starts_with("data:")
+                && !src_part.starts_with("assets/");
+            let new_src = if is_local && !src_part.is_empty() {
+                let candidate = base_dir.join(src_part);
+                match self.import_image(note_id, &candidate) {
+                    Ok(rel) => Some(rel),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            match new_src {
+                Some(rel) => {
+                    out.push_str("![");
+                    out.push_str(alt);
+                    out.push_str("](");
+                    out.push_str(&rel);
+                    if let Some(title) = title_part {
+                        out.push(' ');
+                        out.push_str(title);
+                    }
+                    out.push(')');
+                }
+                None => {
+                    out.push_str(&after_marker[..close_bracket + 1]);
+                    out.push_str(&after_bracket[..end_paren + 1]);
+                }
+            }
+            rest = &after_bracket[end_paren + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    /// 导出 `.md`：引用的图片拷贝到 `<导出目录>/<导出文件名>_assets/`，正文中链接同步改为相对路径。
+    pub fn export_markdown(&self, id: &str, dest: &Path) -> Result<(), AppError> {
+        let note = self.get(id)?;
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        let stem = dest
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("便签")
+            .to_string();
+        let assets_folder = format!("{stem}_assets");
+        let assets_dest = parent.join(&assets_folder);
+        let note_assets = self.note_assets_dir(id);
+
+        let mut out = String::with_capacity(note.content.len());
+        let mut rest = note.content.as_str();
+        while let Some(start) = find_image_start(rest) {
+            let (prefix, after_marker) = rest.split_at(start);
+            out.push_str(prefix);
+            let Some(close_bracket) = after_marker.find(']') else {
+                out.push_str(after_marker);
+                return write_export(dest, &out);
+            };
+            let alt = &after_marker[2..close_bracket];
+            let after_bracket = &after_marker[close_bracket + 1..];
+            if !after_bracket.starts_with('(') {
+                out.push_str(&after_marker[..close_bracket + 1]);
+                rest = after_bracket;
+                continue;
+            }
+            let Some(end_paren) = after_bracket.find(')') else {
+                out.push_str(after_marker);
+                return write_export(dest, &out);
+            };
+            let raw_src = after_bracket[1..end_paren].trim().trim_matches(['<', '>']);
+            let (src_part, title_part) = split_src_title(raw_src);
+            let mut exported = None;
+            if let Some(file_name) = src_part
+                .strip_prefix(&format!("{ASSETS_DIR}/{}/", safe_id(id)))
+            {
+                if !file_name.contains('/') && !file_name.contains('\\') {
+                    let source_file = note_assets.join(file_name);
+                    if source_file.exists() {
+                        fs::create_dir_all(&assets_dest)?;
+                        fs::copy(&source_file, assets_dest.join(file_name))?;
+                        exported = Some(format!("{assets_folder}/{file_name}"));
+                    }
+                }
+            }
+            match exported {
+                Some(new_src) => {
+                    out.push_str("![");
+                    out.push_str(alt);
+                    out.push_str("](");
+                    out.push_str(&new_src);
+                    if let Some(title) = title_part {
+                        out.push(' ');
+                        out.push_str(title);
+                    }
+                    out.push(')');
+                }
+                None => {
+                    out.push_str(&after_marker[..close_bracket + 1]);
+                    out.push_str(&after_bracket[..end_paren + 1]);
+                }
+            }
+            rest = &after_bracket[end_paren + 1..];
+        }
+        out.push_str(rest);
+        write_export(dest, &out)
+    }
+}
+
+fn write_export(dest: &Path, content: &str) -> Result<(), AppError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest, content)?;
+    Ok(())
+}
+
+/// 找到下一个 Markdown 图片起始位置 `![`。
+fn find_image_start(text: &str) -> Option<usize> {
+    text.find("![").filter(|&idx| idx + 1 < text.len())
+}
+
+/// 把 `src "title"` 拆成（src, 可选的 title 部分带引号）。
+fn split_src_title(raw: &str) -> (&str, Option<&str>) {
+    if let Some(space) = raw.find(char::is_whitespace) {
+        (&raw[..space], Some(raw[space..].trim()))
+    } else {
+        (raw, None)
+    }
+}
+
+fn read_note_file(path: &Path) -> Option<Note> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Note>(&text).ok()
+}
+
+fn write_note_file(path: &Path, note: &Note) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(note)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let cleaned = tag.trim().trim_start_matches('#').trim().to_string();
+        if cleaned.is_empty() || out.iter().any(|existing| existing == &cleaned) {
+            continue;
+        }
+        if cleaned.chars().count() > 32 {
+            continue;
+        }
+        out.push(cleaned);
+    }
+    out
+}
+
+fn normalize_image_ext(ext: &str) -> Option<String> {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match lower.as_str() {
+        "png" => Some("png".into()),
+        "jpg" | "jpeg" => Some("jpg".into()),
+        "gif" => Some("gif".into()),
+        "webp" => Some("webp".into()),
+        "bmp" => Some("bmp".into()),
+        "svg" => Some("svg".into()),
+        _ => None,
+    }
+}
+
+/// 只允许 uuid 风格的便签 id 作为路径片段，防止路径穿越。
+fn safe_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "invalid".into()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_store(name: &str) -> (NoteStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "sujian-store-{name}-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        (NoteStore::new(&dir), dir)
+    }
+
+    #[test]
+    fn create_list_get_save_delete() {
+        let (store, dir) = temp_store("crud");
+        assert!(store.list().unwrap().is_empty());
+
+        let note = store.create().unwrap();
+        assert_eq!(note.title, "");
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        let meta = store
+            .save(
+                &note.id,
+                NotePatch {
+                    title: Some("第一条便签".into()),
+                    content: Some("# 你好\n\n这是一段 **正文**。".into()),
+                    tags: Some(vec![" 工作 ".into(), "#工作".into(), "".into()]),
+                    pinned: Some(true),
+                },
+            )
+            .unwrap();
+        assert_eq!(meta.title, "第一条便签");
+        assert_eq!(meta.tags, vec!["工作".to_string()]);
+        assert!(meta.pinned);
+        assert!(meta.preview.contains("你好"));
+
+        let full = store.get(&note.id).unwrap();
+        assert_eq!(full.content, "# 你好\n\n这是一段 **正文**。");
+        assert_eq!(full.created_at, note.created_at);
+
+        store.delete(&note.id).unwrap();
+        assert!(store.get(&note.id).is_err());
+        assert!(store.list().unwrap().is_empty());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn list_sorts_pinned_then_updated() {
+        let (store, dir) = temp_store("sort");
+        let a = store.create().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = store.create().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let c = store.create().unwrap();
+        store
+            .save(&a.id, NotePatch { pinned: Some(true), ..Default::default() })
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .save(&b.id, NotePatch { title: Some("后更新".into()), ..Default::default() })
+            .unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list[0].id, a.id, "置顶的排最前");
+        assert_eq!(list[1].id, b.id, "未置顶的按更新时间倒序");
+        assert_eq!(list[2].id, c.id);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_image_and_delete_note_removes_assets() {
+        let (store, dir) = temp_store("images");
+        let note = store.create().unwrap();
+        let rel = store.save_image_bytes(&note.id, b"fake-png-bytes", "PNG").unwrap();
+        assert!(rel.starts_with(&format!("assets/{}/", note.id)));
+        assert!(rel.ends_with(".png"));
+        let abs = dir.join(&rel);
+        assert!(abs.exists());
+        store.delete(&note.id).unwrap();
+        assert!(!abs.exists());
+        assert!(!store.note_assets_dir(&note.id).exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rejects_bad_image_ext_and_missing_note() {
+        let (store, dir) = temp_store("images-bad");
+        let note = store.create().unwrap();
+        assert!(store.save_image_bytes(&note.id, b"x", "exe").is_err());
+        assert!(store.save_image_bytes("no-such-note", b"x", "png").is_err());
+        assert!(store.save_image_bytes(&note.id, b"", "png").is_err());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn import_image_copies_file() {
+        let (store, dir) = temp_store("import-img");
+        let note = store.create().unwrap();
+        let src = dir.join("photo.JPEG");
+        fs::write(&src, b"jpeg-bytes").unwrap();
+        let rel = store.import_image(&note.id, &src).unwrap();
+        assert!(rel.starts_with(&format!("assets/{}/", note.id)));
+        assert!(rel.ends_with(".jpg"));
+        assert_eq!(fs::read(dir.join(&rel)).unwrap(), b"jpeg-bytes");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn preview_strips_markdown() {
+        let preview = make_preview("# 标题\n\n![图](assets/a/b.png)\n\n- 第一项 **加粗** 文字");
+        assert!(!preview.contains("assets/"));
+        assert!(!preview.contains("#"));
+        assert!(preview.contains("标题"));
+        assert!(preview.contains("第一项"));
+        let long = "字".repeat(300);
+        assert!(make_preview(&long).chars().count() <= PREVIEW_LIMIT + 1);
+    }
+
+    #[test]
+    fn word_count_mixed_text() {
+        assert_eq!(count_words("hello world"), 2);
+        assert_eq!(count_words("你好世界"), 4);
+        assert_eq!(count_words("hello 世界"), 3);
+        assert_eq!(count_words(""), 0);
+    }
+
+    #[test]
+    fn import_markdown_rewrites_relative_images() {
+        let (store, dir) = temp_store("import-md");
+        let src_dir = dir.join("src-md");
+        fs::create_dir_all(src_dir.join("pics")).unwrap();
+        fs::write(src_dir.join("pics/a.png"), b"png-a").unwrap();
+        let md = src_dir.join("我的笔记.md");
+        fs::write(
+            &md,
+            "正文\n\n![图一](pics/a.png)\n![远程](https://example.com/x.png)\n![缺失](pics/missing.png)\n",
+        )
+        .unwrap();
+
+        let note = store.import_markdown(&md).unwrap();
+        assert_eq!(note.title, "我的笔记");
+        let expected_prefix = format!("![图一](assets/{}/", note.id);
+        assert!(note.content.contains(&expected_prefix), "content={}", note.content);
+        assert!(note.content.contains("![远程](https://example.com/x.png)"));
+        assert!(note.content.contains("![缺失](pics/missing.png)"));
+        let copied: Vec<_> = fs::read_dir(store.note_assets_dir(&note.id)).unwrap().collect();
+        assert_eq!(copied.len(), 1);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn export_markdown_copies_referenced_images_only() {
+        let (store, dir) = temp_store("export-md");
+        let note = store.create().unwrap();
+        let rel_a = store.save_image_bytes(&note.id, b"a", "png").unwrap();
+        let rel_b = store.save_image_bytes(&note.id, b"b", "png").unwrap();
+        let other = store.create().unwrap();
+        let rel_other = store.save_image_bytes(&other.id, b"o", "png").unwrap();
+        let content = format!(
+            "正文\n![A]({rel_a} \"标题\")\n![B]({rel_b})\n![外](https://example.com/x.png)\n![他]({rel_other})\n"
+        );
+        store
+            .save(&note.id, NotePatch { content: Some(content), ..Default::default() })
+            .unwrap();
+
+        let dest = dir.join("out/我的导出.md");
+        store.export_markdown(&note.id, &dest).unwrap();
+        let exported = fs::read_to_string(&dest).unwrap();
+        let a_name = rel_a.rsplit('/').next().unwrap();
+        let b_name = rel_b.rsplit('/').next().unwrap();
+        assert!(exported.contains(&format!("![A](我的导出_assets/{a_name} \"标题\")")));
+        assert!(exported.contains(&format!("![B](我的导出_assets/{b_name})")));
+        assert!(exported.contains("![外](https://example.com/x.png)"));
+        assert!(exported.contains(&format!("![他]({rel_other})")));
+        let out_assets = dir.join("out/我的导出_assets");
+        let names: Vec<String> = fs::read_dir(&out_assets)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 2, "只拷贝本便签引用的图片: {names:?}");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn safe_id_blocks_path_traversal() {
+        assert_eq!(safe_id("../etc/passwd"), "etcpasswd");
+        assert_eq!(safe_id("abc-123"), "abc-123");
+        assert_eq!(safe_id(""), "invalid");
+    }
+
+    #[test]
+    fn search_matches_title_content_and_tags() {
+        let (store, dir) = temp_store("search");
+        let a = store.create().unwrap();
+        let b = store.create().unwrap();
+        let c = store.create().unwrap();
+        store
+            .save(
+                &a.id,
+                NotePatch {
+                    title: Some("Grocery List".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .save(
+                &b.id,
+                NotePatch {
+                    content: Some("记得买牛奶".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .save(
+                &c.id,
+                NotePatch {
+                    tags: Some(vec!["灵感".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mut hits = store.search("grocery").unwrap();
+        hits.sort();
+        assert_eq!(hits, vec![a.id.clone()]);
+        assert_eq!(store.search("牛奶").unwrap(), vec![b.id.clone()]);
+        assert_eq!(store.search("灵感").unwrap(), vec![c.id.clone()]);
+        assert!(store.search("   ").unwrap().is_empty());
+        assert!(store.search("不存在的词").unwrap().is_empty());
+        fs::remove_dir_all(dir).ok();
+    }
+}

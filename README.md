@@ -1,0 +1,122 @@
+# 素笺 Sujian
+
+轻量、简洁、低占用的跨平台桌面便签工具。基于 Tauri 2 + React + TypeScript 构建，支持 Markdown 编辑与预览、插入图片、托盘与全局快捷键、磁贴置顶小窗、深色模式、标签搜索与 Markdown 导入导出。
+
+## 功能特点
+
+- **便签管理**：新建、编辑、删除、置顶；自动保存（输入防抖 600ms，失焦/切换/退出前立即落盘）
+- **Markdown 编辑与预览**：GFM 表格、任务列表、删除线、代码块；预览组件按需懒加载
+- **插入图片**：工具栏选图 / 粘贴截图（`Ctrl+V`）/ 拖入图片文件；图片复制到应用数据目录 `assets/<便签id>/`，原图删除不影响便签
+- **搜索与标签**：标题 / 标签 / 正文全文检索；侧栏标签列表自动汇总
+- **快捷便签**：`Ctrl+Space` 随时呼出小窗，呼出即新便签，空便签收起自动清理
+- **磁贴小窗**：把便签固定为桌面置顶小窗，可拖动、可缩放，记住位置与大小
+- **托盘**：关闭主窗口默认最小化到托盘（可在设置改为退出）
+- **深色模式**：浅色 / 深色 / 跟随系统
+- **导入导出**：导入 `.md` 自动拷贝同目录引用的图片；导出 `.md` 时把引用图片拷到 `<文件名>_assets/` 并重写链接
+
+## 快速开始
+
+### 环境要求
+
+- [Node.js](https://nodejs.org/) 20.19+ 或 22.12+
+- [Rust](https://www.rust-lang.org/tools/install) 工具链（stable）
+- Windows：Visual Studio C++ Build Tools、WebView2（Windows 11 已内置）
+- macOS：Xcode Command Line Tools
+- Linux：`libwebkit2gtk-4.1-dev`、`libgtk-3-dev`、`libsoup-3.0-dev`、`librsvg2-dev`、`libayatana-appindicator3-dev`
+
+### 命令
+
+```bash
+npm install          # 安装前端依赖（首次会下载 Tauri CLI）
+
+npm run tauri dev    # 启动开发版
+npm run tauri build  # 构建安装包（产物在 src-tauri/target/release/bundle/）
+
+npm run build        # 仅构建前端（tsc + vite build）
+npm run test         # 前端单元测试（Vitest）
+```
+
+后端测试与检查：
+
+```bash
+cd src-tauri
+cargo test --lib                             # 后端单元测试（存储 / 设置 / 快捷键解析）
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+### 默认快捷键
+
+| 快捷键 | 作用 |
+| --- | --- |
+| `Ctrl+Space` | 呼出 / 收起快捷便签（可在设置中修改，留空则关闭） |
+| `Ctrl+N` | 新建便签（主窗口） |
+| `Ctrl+S` | 立即保存当前便签 |
+| `Ctrl+F` | 聚焦搜索框 |
+| `Esc` | 收起快捷便签 / 关闭弹窗 |
+
+## 数据存储
+
+所有数据保存在本机应用数据目录（不联网、不上传）：
+
+| 平台 | 路径 |
+| --- | --- |
+| Windows | `%APPDATA%\com.sujian.app` |
+| macOS | `~/Library/Application Support/com.sujian.app` |
+| Linux | `~/.local/share/com.sujian.app` |
+
+```text
+<数据目录>/
+├── notes/<便签id>.json     每条便签一个文件（id、标题、正文、标签、置顶、时间戳）
+├── assets/<便签id>/        该便签的图片（uuid 命名）
+├── settings.json           主题、快捷键、关闭到托盘
+└── tiles.json              磁贴窗口的位置与大小
+```
+
+Markdown 正文里的图片以相对路径引用：`![alt](assets/<便签id>/<文件>.png)`。
+
+## 目录结构
+
+```text
+Project_0/
+├── index.html                 前端入口（含首帧主题脚本）
+├── package.json / tsconfig.json / vite.config.ts
+├── src/                       前端（React + TS）
+│   ├── main.tsx / App.tsx     入口；按窗口 label 挂载主窗口 / 快捷便签 / 磁贴
+│   ├── types.ts               与 Rust 端结构体对应的共享类型
+│   ├── pages/                 MainWindow、QuickNote、TileNote 三个窗口页面
+│   ├── components/            Titlebar、NoteCard、SettingsPanel、Dialog、Toast、Icons
+│   ├── features/
+│   │   ├── notes/             Tauri 命令封装、工具函数、保存合并
+│   │   ├── images/            插入图片（选图/粘贴）、原生文件拖放
+│   │   ├── markdown/          预览渲染、图片路径解析
+│   │   └── settings/          主题与设置
+│   └── styles/global.css      主题变量与全部样式（原生 CSS）
+├── src-tauri/                 后端（Tauri 约定目录）
+│   ├── Cargo.toml / tauri.conf.json / capabilities/
+│   ├── icons/                 应用图标
+│   └── src/
+│       ├── main.rs / lib.rs   入口、状态、命令注册
+│       ├── store.rs           便签/图片/导入导出存储（不依赖 Tauri，可单测）
+│       ├── settings.rs        设置与磁贴布局持久化
+│       ├── shortcut.rs        全局快捷键字符串解析
+│       ├── desktop.rs         托盘、快捷键、各窗口创建与窗口事件
+│       └── error.rs           统一错误类型
+├── tests/unit/                前端单元测试（Vitest）
+├── docs/requirements/         设计文档
+├── scripts/                   辅助脚本
+└── assets/                    应用图标源文件
+```
+
+## 约定
+
+- `src/` 只放生产代码；前端测试在 `tests/unit/`，后端单元测试内联在 `src-tauri/src/*.rs` 的 `#[cfg(test)]` 中。
+- 所有密钥、令牌、本地路径放在 `.env`，禁止写入 `config/` 或代码。
+- 构建产物写 `dist/` 或 `src-tauri/target/`，运行输出写 `output/`，都不要提交到 Git。
+- 新增目录或改变结构时，同步更新本 README 的目录结构。
+
+## 开发流程
+
+1. 从 `main` 拉分支：`feature/<简述>` 或 `fix/<简述>`。
+2. 提交前运行测试与静态检查（`npm run test`、`npm run build`、`cargo test --lib`）。
+3. 通过 Pull Request 合并，并在 `CHANGELOG.md` 记录变更。

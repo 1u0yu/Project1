@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+tmp/
+output/
+logs/
+*.log
+src-tauri/target/
+src-tauri/gen/schemas/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+coverage/
