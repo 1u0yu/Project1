@@ -58,6 +58,27 @@ export function useAppSettings() {
     };
   }, []);
 
+  // 数据目录被切换（可能是本窗口或其它窗口）：刷新 dataDir，触发各窗口重新加载
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const off = await listen<string>("data-dir-changed", (event) => {
+          setDataDir(event.payload);
+        });
+        if (cancelled) off();
+        else unlisten = off;
+      } catch {
+        // 非 Tauri 环境忽略
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   // 跟随系统主题变化
   const themeOption = settings?.theme;
   useEffect(() => {

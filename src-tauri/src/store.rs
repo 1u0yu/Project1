@@ -19,6 +19,54 @@ pub const NOTES_DIR: &str = "notes";
 pub const ASSETS_DIR: &str = "assets";
 const PREVIEW_LIMIT: usize = 120;
 
+/// 把数据目录从 `from` 复制到 `to`（notes、assets、tiles.json 等），
+/// 跳过 settings.json —— 设置文件始终保存在默认应用数据目录，避免指向自身。
+pub fn migrate_data_dir(from: &Path, to: &Path) -> Result<(), AppError> {
+    if from == to {
+        return Ok(());
+    }
+    fs::create_dir_all(to)?;
+    // 目标目录落在源目录内部时会无限递归复制，直接拒绝
+    let from_canon = fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
+    let to_canon = fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf());
+    if to_canon != from_canon && to_canon.starts_with(&from_canon) {
+        return Err(AppError::new("dataDir", "新目录不能位于当前数据目录之内"));
+    }
+    let Ok(entries) = fs::read_dir(from) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == crate::settings::SETTINGS_FILE {
+            continue;
+        }
+        let src = entry.path();
+        let dst = to.join(&name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else if file_type.is_file() {
+            fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> Result<(), AppError> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)?.flatten() {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else if file_type.is_file() {
+            fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 /// 列表接口返回的便签元数据（不含正文）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -863,5 +911,43 @@ mod tests {
         assert!(store.search("   ").unwrap().is_empty());
         assert!(store.search("不存在的词").unwrap().is_empty());
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn migrate_data_dir_copies_notes_and_images_but_not_settings() {
+        let (store, dir) = temp_store("migrate-src");
+        let note = store.create().unwrap();
+        store
+            .save(
+                &note.id,
+                NotePatch {
+                    title: Some("迁移".into()),
+                    content: Some("hello".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rel = store.save_image_bytes(&note.id, b"img", "png").unwrap();
+        fs::write(dir.join("settings.json"), "{}").unwrap();
+        fs::write(dir.join("tiles.json"), "{}").unwrap();
+
+        // 目标目录在源目录内部：应拒绝，避免递归复制
+        let nested = dir.join("moved/into");
+        let err = migrate_data_dir(&dir, &nested).unwrap_err();
+        assert_eq!(err.code, "dataDir");
+        fs::remove_dir_all(dir.join("moved")).ok();
+
+        let target = dir.with_extension("moved");
+        migrate_data_dir(&dir, &target).unwrap();
+        assert!(!target.join("settings.json").exists());
+        assert!(target.join("tiles.json").exists());
+        let moved = NoteStore::new(&target);
+        assert_eq!(moved.get(&note.id).unwrap().title, "迁移");
+        assert!(target.join(rel).exists());
+
+        // 同目录迁移是空操作
+        migrate_data_dir(&target, &target).unwrap();
+        fs::remove_dir_all(dir).ok();
+        fs::remove_dir_all(target).ok();
     }
 }

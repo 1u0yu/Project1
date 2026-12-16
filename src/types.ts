@@ -34,6 +34,8 @@ export interface Settings {
   theme: ThemeOption;
   shortcut: string;
   closeToTray: boolean;
+  /** 自定义数据目录；undefined/null 表示使用默认目录 */
+  dataDir?: string | null;
 }
 
 export type ChangedKind = "created" | "saved" | "deleted";

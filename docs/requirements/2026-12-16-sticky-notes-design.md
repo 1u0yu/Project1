@@ -183,3 +183,20 @@ Project_0/
 - **退出**：托盘「退出」或关闭到托盘关闭时，后端发 `flush-and-quit` 让各窗口立即落盘，1.2s 后退出兜底。
 - **命令清单变化**：`notes_create` 增加 `source` 参数；`notes_save` 改为 `notes_save(id, patch, source)`；新增 `notes_search`、`notes_import_image`；移除未使用的 `close_tile_window` / `toggle_quick_window` / `show_main_window` / `quit_app`（窗口命令仅保留 `open_tile_window`、`hide_quick_window`、`quit_now`）。
 - **测试现状**：后端 `cargo test --lib` 20 项通过；前端 `vitest run` 38 项通过；`tsc --noEmit` 与 `vite build` 通过（MarkdownPreview 独立 chunk 约 174 KB，主 chunk 约 277 KB）。沙箱内用 Xvfb + 真实 Tauri 二进制做了界面冒烟：主窗口 CRUD/自动保存/预览切换/设置弹窗/深色模式、全局快捷键呼出快捷便签与空便签清理、磁贴窗口、图片 asset 协议加载、删除确认均已验证；Windows 上的打包、托盘点击、真实窗口焦点/快捷键需在本机 `npm run tauri dev` 复验。
+
+
+## 11. 迭代记录（2026-12-16 晚）
+
+用户反馈后追加的三项改动：
+
+1. **编辑态即时预览（Typora 式图片）+ 快捷便签 UI 重做**
+   - 引入 CodeMirror 6（`@codemirror/state|view|commands|language` + `@lezer/markdown` + `@lezer/highlight`，不再依赖 `@codemirror/lang-markdown` 以免带入 html/css/js 解析器），编辑器与 Markdown 预览各自拆成独立 chunk 懒加载（主包约 279 KB / gzip 86 KB，编辑器 chunk 约 324 KB / gzip 106 KB，预览 chunk 约 174 KB / gzip 53 KB）。
+   - `MarkdownEditor` 通过 `ViewPlugin` 解析语法树里的 `Image` 节点：光标不在该节点范围内时用 `Decoration.replace` 显示自定义 widget（图片 + 下方显示原始 `![alt](路径)` 文本）；点击图片把光标置入该位置，立即恢复原始 Markdown 供修改；解析用纯函数 `parseMarkdownImage`（有单测）。
+   - 快捷便签工具栏改为图标按钮（预览/编辑 `IconEye`/`IconEdit`、插入图片 `IconImage`、收起 `IconClose`），品牌标识与主窗口标题栏一致（圆点 + 「快捷便签」）；快捷便签的输入区同样换成 `MarkdownEditor`。
+2. **关闭主窗口直接退出 bug**
+   - 根因：主窗口前端调用了 `getCurrentWindow().onCloseRequested()`；Tauri JS API 在回调未 `preventDefault()` 时会 `destroy()` 窗口——即使 Rust 端 `api.prevent_close()` 生效，窗口仍被 JS 销毁。
+   - 修复：移除前端 `onCloseRequested`；Rust 端在 `WindowEvent::CloseRequested { api }` 里统一 `prevent_close()`，按 `closeToTray` 隐藏或退出，并广播 `flush-notes` 事件让编辑器立刻落盘。
+3. **自定义存储位置**
+   - `Settings` 新增可选 `dataDir`（settings.json 永远保存在默认应用数据目录，避免自引用）；`AppState` 的 `data_dir`/`store` 改为 `Mutex` 可在运行时切换。
+   - 设置面板新增「存储位置」：显示当前路径（`notes_data_dir`）、「打开」按钮（`revealItemInDir`）、「更改…」目录选择框、「恢复默认目录」（`data_dir_default` 命令用于展示默认路径）。
+   - `settings_set` 切换目录时：若目标是自定义目录先探测可写；`store::migrate_data_dir` 把当前目录的 notes/assets/tiles.json 复制到新目录（跳过 settings.json，拒绝把新目录选到当前目录内部）；成功后更新 `asset_protocol_scope` 并广播 `data-dir-changed`，各窗口重新加载。

@@ -18,28 +18,47 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub const NOTES_CHANGED_EVENT: &str = "notes-changed";
 
 pub struct AppState {
-    pub data_dir: PathBuf,
-    pub store: NoteStore,
+    /// 默认应用数据目录：settings.json 永远保存在这里。
+    pub default_data_dir: PathBuf,
+    /// 当前生效的数据目录（默认目录或用户自定义目录）。
+    pub data_dir: Mutex<PathBuf>,
+    pub store: Mutex<NoteStore>,
     pub settings: Mutex<Settings>,
     /// 磁贴窗口移动/缩放事件的节流时间戳：window label -> 上次保存时间
     pub tile_save_last: Mutex<HashMap<String, Instant>>,
+}
+
+impl AppState {
+    fn store(&self) -> Result<NoteStore, AppError> {
+        self.store
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| AppError::new("state", "存储状态锁失效"))
+    }
+
+    fn current_data_dir(&self) -> Result<PathBuf, AppError> {
+        self.data_dir
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| AppError::new("state", "数据目录状态锁失效"))
+    }
 }
 
 // ---------- 便签命令 ----------
 
 #[tauri::command]
 fn notes_list(state: State<AppState>) -> Result<Vec<NoteMeta>, AppError> {
-    state.store.list()
+    state.store()?.list()
 }
 
 #[tauri::command]
 fn notes_get(state: State<AppState>, id: String) -> Result<Note, AppError> {
-    state.store.get(&id)
+    state.store()?.get(&id)
 }
 
 #[tauri::command]
 fn notes_create(app: AppHandle, state: State<AppState>, source: Option<String>) -> Result<Note, AppError> {
-    let note = state.store.create()?;
+    let note = state.store()?.create()?;
     emit_changed(&app, &note.id, "created", source.as_deref());
     Ok(note)
 }
@@ -52,39 +71,45 @@ fn notes_save(
     patch: NotePatch,
     source: Option<String>,
 ) -> Result<NoteMeta, AppError> {
-    let meta = state.store.save(&id, patch)?;
+    let meta = state.store()?.save(&id, patch)?;
     emit_changed(&app, &id, "saved", source.as_deref());
     Ok(meta)
 }
 
 #[tauri::command]
 fn notes_delete(app: AppHandle, state: State<AppState>, id: String, source: Option<String>) -> Result<(), AppError> {
-    state.store.delete(&id)?;
+    state.store()?.delete(&id)?;
     desktop::close_tile_window(&app, &id);
     emit_changed(&app, &id, "deleted", source.as_deref());
     Ok(())
 }
 
 #[tauri::command]
-fn notes_data_dir(state: State<AppState>) -> String {
-    state.data_dir.to_string_lossy().to_string()
+fn notes_data_dir(state: State<AppState>) -> Result<String, AppError> {
+    Ok(state.current_data_dir()?.to_string_lossy().to_string())
+}
+
+/// 默认数据目录（设置里展示「恢复默认」时使用）。
+#[tauri::command]
+fn data_dir_default(state: State<AppState>) -> String {
+    state.default_data_dir.to_string_lossy().to_string()
 }
 
 #[tauri::command]
 fn notes_search(state: State<AppState>, query: String) -> Result<Vec<String>, AppError> {
-    state.store.search(&query)
+    state.store()?.search(&query)
 }
 
 #[tauri::command]
 fn notes_import_markdown(app: AppHandle, state: State<AppState>, path: String, source: Option<String>) -> Result<Note, AppError> {
-    let note = state.store.import_markdown(&PathBuf::from(path))?;
+    let note = state.store()?.import_markdown(&PathBuf::from(path))?;
     emit_changed(&app, &note.id, "created", source.as_deref());
     Ok(note)
 }
 
 #[tauri::command]
 fn notes_export_markdown(state: State<AppState>, id: String, dest_path: String) -> Result<(), AppError> {
-    state.store.export_markdown(&id, &PathBuf::from(dest_path))
+    state.store()?.export_markdown(&id, &PathBuf::from(dest_path))
 }
 
 // ---------- 图片命令 ----------
@@ -106,13 +131,13 @@ fn notes_save_image_bytes(request: tauri::ipc::Request<'_>, state: State<AppStat
     };
     let note_id = header("x-note-id")?;
     let ext = header("x-image-ext")?;
-    state.store.save_image_bytes(&note_id, data, &ext)
+    state.store()?.save_image_bytes(&note_id, data, &ext)
 }
 
 /// 从本地文件路径拷贝图片（本地选图、拖入文件时使用）。
 #[tauri::command]
 fn notes_import_image(state: State<AppState>, note_id: String, source_path: String) -> Result<String, AppError> {
-    state.store.import_image(&note_id, &PathBuf::from(source_path))
+    state.store()?.import_image(&note_id, &PathBuf::from(source_path))
 }
 
 // ---------- 设置命令 ----------
@@ -144,22 +169,86 @@ fn settings_set(app: AppHandle, state: State<AppState>, settings: Settings) -> R
             return Err(err);
         }
     }
-    match settings::save_settings(&state.data_dir, &next) {
+
+    // 数据目录变更：先校验/迁移，成功后再落盘设置，失败则回滚快捷键
+    let data_dir_changed = next.data_dir != current.data_dir;
+    if data_dir_changed {
+        if let Err(err) = switch_data_dir(&app, &state, &next.data_dir) {
+            if shortcut_changed {
+                let _ = desktop::apply_shortcut(&app, &current.shortcut);
+            }
+            return Err(err);
+        }
+    }
+
+    match settings::save_settings(&state.default_data_dir, &next) {
         Ok(saved) => {
             next = saved;
             if let Ok(mut guard) = state.settings.lock() {
                 *guard = next.clone();
             }
             let _ = app.emit("settings-changed", &next);
+            if data_dir_changed {
+                let dir = state.current_data_dir()?;
+                let _ = app.emit("data-dir-changed", dir.to_string_lossy().to_string());
+            }
             Ok(next)
         }
         Err(err) => {
             if shortcut_changed {
                 let _ = desktop::apply_shortcut(&app, &current.shortcut);
             }
+            if data_dir_changed {
+                // 设置写入失败：切回原数据目录
+                let _ = switch_data_dir(&app, &state, &current.data_dir);
+            }
             Err(err)
         }
     }
+}
+
+/// 切换数据目录：`target` 为 None 表示使用默认目录。
+/// 默认目录 → 新目录或新目录 → 默认目录时，会把当前数据复制过去（不删除源数据）。
+fn switch_data_dir(app: &AppHandle, state: &AppState, target: &Option<String>) -> Result<(), AppError> {
+    let default_dir = state.default_data_dir.clone();
+    let current_dir = state.current_data_dir()?;
+    let next_dir: PathBuf = match target {
+        Some(path) => PathBuf::from(path),
+        None => default_dir.clone(),
+    };
+
+    if next_dir != current_dir {
+        if target.is_some() {
+            // 自定义目录：提前探测可写，失败时给出明确提示
+            std::fs::create_dir_all(&next_dir)?;
+            let probe = next_dir.join(".sujian-write-test");
+            std::fs::write(&probe, b"ok")
+                .map_err(|err| AppError::new("dataDir", format!("该目录无法写入：{err}")))?;
+            let _ = std::fs::remove_file(&probe);
+        }
+        store::migrate_data_dir(&current_dir, &next_dir)
+            .map_err(|err| AppError::new("dataDir", format!("迁移数据失败：{}", err.message)))?;
+    }
+
+    // 只放开当前数据目录的 asset 读取权限
+    let scope = app.asset_protocol_scope();
+    let _ = scope.allow_directory(&next_dir, true);
+
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::new("state", "存储状态锁失效"))?;
+        *store = NoteStore::new(&next_dir);
+    }
+    {
+        let mut dir = state
+            .data_dir
+            .lock()
+            .map_err(|_| AppError::new("state", "数据目录状态锁失效"))?;
+        *dir = next_dir;
+    }
+    Ok(())
 }
 
 // ---------- 窗口命令 ----------
@@ -204,23 +293,42 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            let data_dir = app
+            let default_data_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|err| format!("无法确定应用数据目录：{err}"))?;
-            std::fs::create_dir_all(&data_dir)?;
-            let store = NoteStore::new(&data_dir);
-            let loaded_settings = settings::load_settings(&data_dir);
+            std::fs::create_dir_all(&default_data_dir)?;
+            let loaded_settings = settings::load_settings(&default_data_dir);
+
+            // 自定义数据目录：不存在则创建；创建失败时退回默认目录，避免启动失败
+            let data_dir = match loaded_settings.data_dir.clone() {
+                Some(custom) => {
+                    let path = PathBuf::from(&custom);
+                    if std::fs::create_dir_all(&path).is_ok() {
+                        path
+                    } else {
+                        eprintln!("自定义数据目录不可用，已回退到默认目录：{custom}");
+                        default_data_dir.clone()
+                    }
+                }
+                None => default_data_dir.clone(),
+            };
+            if data_dir != default_data_dir {
+                // 首次使用自定义目录：把默认目录中已有数据复制过去（源数据保留）
+                let _ = store::migrate_data_dir(&default_data_dir, &data_dir);
+            }
 
             {
-                // 只允许前端读取应用数据目录下的资源（图片），不放开其他路径
+                // 只允许前端读取当前数据目录下的资源（图片），不放开其他路径
                 let scope = app.asset_protocol_scope();
+                let _ = scope.allow_directory(&default_data_dir, true);
                 let _ = scope.allow_directory(&data_dir, true);
             }
 
             app.manage(AppState {
-                data_dir,
-                store,
+                default_data_dir,
+                data_dir: Mutex::new(data_dir.clone()),
+                store: Mutex::new(NoteStore::new(&data_dir)),
                 settings: Mutex::new(loaded_settings),
                 tile_save_last: Mutex::new(HashMap::new()),
             });
@@ -238,6 +346,7 @@ pub fn run() {
             notes_save,
             notes_delete,
             notes_data_dir,
+            data_dir_default,
             notes_search,
             notes_import_markdown,
             notes_export_markdown,

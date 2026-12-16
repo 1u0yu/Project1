@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { useToast } from "../components/Toast";
 import { Titlebar } from "../components/Titlebar";
@@ -8,6 +7,7 @@ import { NoteCard } from "../components/NoteCard";
 import { ConfirmDialog, MoreMenu } from "../components/Dialog";
 import { SettingsPanel } from "../components/SettingsPanel";
 import { MarkdownPreviewLazy } from "../features/markdown/MarkdownPreviewLazy";
+import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/MarkdownEditorLazy";
 import { useImageInsert } from "../features/images/useImageInsert";
 import { useFileDrop } from "../features/images/useFileDrop";
 import {
@@ -76,7 +76,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const [showSettings, setShowSettings] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<MarkdownEditorHandle>(null);
   const searchTimerRef = useRef<number | null>(null);
   const toastRef = useRef(toast);
   toastRef.current = toast;
@@ -182,19 +182,21 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   useEffect(() => {
     const onFlush = () => void flushSave();
     window.addEventListener("sujian:flush", onFlush);
-    const win = getCurrentWindow();
-    let unlistenClose: (() => void) | undefined;
-    void win
-      .onCloseRequested(() => {
-        void flushSave();
-      })
+    // 注意：不要在这里用 JS 的 onCloseRequested —— Tauri JS API 在回调未 preventDefault 时
+    // 会销毁窗口，导致「关闭」直接退出、绕过后端的隐藏到托盘逻辑。关闭由 Rust 端统一拦截，
+    // 关闭前后端发 flush-notes 让这里立即保存。
+    let unlistenFlushNotes: (() => void) | undefined;
+    let cancelled = false;
+    void listen("flush-notes", onFlush)
       .then((off) => {
-        unlistenClose = off;
+        if (cancelled) off();
+        else unlistenFlushNotes = off;
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       window.removeEventListener("sujian:flush", onFlush);
-      unlistenClose?.();
+      unlistenFlushNotes?.();
       if (dirtyRef.current && draftRef.current) {
         void saveNote(
           draftRef.current.id,
@@ -226,6 +228,42 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
     [flushSave, reloadList],
   );
 
+  // 数据目录被切换（设置里更改存储位置）：重新加载列表并刷新当前草稿
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const off = await listen<string>("data-dir-changed", () => {
+          cancelPendingSave();
+          dirtyRef.current = false;
+          setDraft(null);
+          setActiveId(null);
+          setSearchText("");
+          setSearchIds(null);
+          setActiveTag(null);
+          setNav("all");
+          void reloadList().then(async () => {
+            try {
+              const list = await listNotes();
+              if (list.length > 0) void selectNote(list[0].id);
+            } catch {
+              // 忽略
+            }
+          });
+        });
+        if (cancelled) off();
+        else unlisten = off;
+      } catch {
+        // 忽略
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [reloadList, cancelPendingSave, selectNote]);
+
   // 初始：优先选中第一条（或保持上次所选）
   useEffect(() => {
     if (!loaded) return;
@@ -252,7 +290,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       setNav("all");
       setViewMode("edit");
       requestAnimationFrame(() => {
-        textareaRef.current?.focus();
+        editorRef.current?.focus();
       });
       void reloadList();
     } catch (err) {
@@ -296,23 +334,15 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const insertSnippets = useCallback(
     (snippets: string[]) => {
       if (snippets.length === 0) return;
-      const current = draftRef.current;
-      if (!current) return;
-      const textarea = textareaRef.current;
-      const start = textarea ? textarea.selectionStart : current.content.length;
-      const end = textarea ? textarea.selectionEnd : current.content.length;
-      const before = current.content.slice(0, start);
-      const after = current.content.slice(end);
-      const leading = before.length > 0 && !before.endsWith("\n") ? "\n" : "";
-      const text = leading + snippets.join("\n") + "\n";
-      const value = before + text + after;
-      updateDraft({ content: value });
-      requestAnimationFrame(() => {
-        if (!textarea) return;
-        textarea.focus();
-        const cursor = before.length + text.length;
-        textarea.setSelectionRange(cursor, cursor);
-      });
+      if (!draftRef.current) return;
+      // 编辑态由 CodeMirror 在当前光标/选区插入；预览态回退为追加到末尾
+      if (editorRef.current) {
+        editorRef.current.insertText(snippets.join("\n"));
+      } else {
+        const current = draftRef.current;
+        const text = (current.content.length > 0 && !current.content.endsWith("\n") ? "\n" : "") + snippets.join("\n") + "\n";
+        updateDraft({ content: current.content + text });
+      }
     },
     [updateDraft],
   );
@@ -703,25 +733,19 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
 
               <div className="editor-content">
                 {viewMode === "edit" ? (
-                  <textarea
-                    ref={textareaRef}
-                    className="content-textarea"
-                    placeholder="开始书写…  支持 Markdown 语法；可粘贴截图或把图片拖到这里"
-                    value={draft.content}
-                    spellCheck={false}
-                    onChange={(e) => updateDraft({ content: e.target.value })}
-                    onBlur={() => void flushSave()}
-                    onPaste={(e) => {
-                      const data = e.clipboardData;
-                      const hasImage = Array.from(data?.items ?? []).some(
-                        (item) => item.kind === "file" && item.type.startsWith("image/"),
-                      );
-                      if (hasImage) {
-                        e.preventDefault();
+                  <div className="content-editor">
+                    <MarkdownEditor
+                      ref={editorRef}
+                      value={draft.content}
+                      dataDir={dataDir}
+                      placeholder="开始书写…  支持 Markdown 语法；可粘贴截图或把图片拖到这里"
+                      onChange={(value) => updateDraft({ content: value })}
+                      onBlur={() => void flushSave()}
+                      onPasteImages={(data) => {
                         void insertImage.insertFromDataTransfer(data).then(insertSnippets);
-                      }
-                    }}
-                  />
+                      }}
+                    />
+                  </div>
                 ) : (
                   <div className="content-preview">
                     {draft.content.trim() ? (

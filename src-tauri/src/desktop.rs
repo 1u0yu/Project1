@@ -143,7 +143,7 @@ pub fn open_tile_window(app: &AppHandle, note_id: &str) -> Result<(), AppError> 
         return Ok(());
     }
 
-    let data_dir = app.state::<AppState>().data_dir.clone();
+    let data_dir = current_data_dir(app);
     let layout = settings::load_tile_layout(&data_dir);
 
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
@@ -194,7 +194,7 @@ pub fn close_tile_window(app: &AppHandle, note_id: &str) {
     if let Some(window) = app.get_webview_window(&format!("{TILE_PREFIX}{note_id}")) {
         let _ = window.close();
     }
-    let data_dir = app.state::<AppState>().data_dir.clone();
+    let data_dir = current_data_dir(app);
     let _ = settings::remove_tile_bounds(&data_dir, note_id);
 }
 
@@ -210,6 +210,8 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                 .lock()
                 .map(|s| s.close_to_tray)
                 .unwrap_or(true);
+            // 无论隐藏到托盘还是退出，都先让前端把未落盘的编辑立即保存
+            let _ = app.emit("flush-notes", ());
             api.prevent_close();
             if close_to_tray {
                 let _ = window.hide();
@@ -234,6 +236,14 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         }
         _ => {}
     }
+}
+
+fn current_data_dir(app: &AppHandle) -> std::path::PathBuf {
+    app.state::<AppState>()
+        .data_dir
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
 }
 
 fn tile_bounds_of(window: &Window) -> Option<TileBounds> {
@@ -275,7 +285,7 @@ fn save_tile_bounds(window: &Window, label: &str) {
     let Some(bounds) = tile_bounds_of(window) else {
         return;
     };
-    let data_dir = window.app_handle().state::<AppState>().data_dir.clone();
+    let data_dir = current_data_dir(window.app_handle());
     let _ = settings::save_tile_bounds(&data_dir, note_id, bounds);
 }
 

@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { useToast } from "../components/Toast";
+import { IconClose, IconEdit, IconEye, IconImage } from "../components/Icons";
 import { MarkdownPreviewLazy } from "../features/markdown/MarkdownPreviewLazy";
+import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/MarkdownEditorLazy";
 import { useImageInsert } from "../features/images/useImageInsert";
 import { useFileDrop } from "../features/images/useFileDrop";
 import { createNote, deleteNote, errorMessage, getNote, hideQuickWindow, saveNote } from "../features/notes/api";
-import { countWords, insertAtCursor } from "../features/notes/noteUtils";
+import { countWords } from "../features/notes/noteUtils";
 import type { Note } from "../types";
 
 const QUICK_SOURCE = "quick";
@@ -30,10 +32,9 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
   const noteRef = useRef<Note | null>(null);
   const dirtyRef = useRef(false);
   const timerRef = useRef<number | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<MarkdownEditorHandle>(null);
   const [mode, setMode] = useState<"edit" | "preview">("edit");
-  const modeRef = useRef(mode);
-  modeRef.current = mode;
+  const [saveHint, setSaveHint] = useState<"idle" | "saved">("idle");
   // 防重入：StrictMode 会重复执行挂载 effect，或事件与挂载同时触发，
   // 没有这个守卫时并发调用 prepareForShow 会各建一条便签。
   const preparingRef = useRef<Promise<void> | null>(null);
@@ -54,6 +55,7 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
     dirtyRef.current = false;
     try {
       await saveNote(current.id, { content: current.content, title: current.title }, QUICK_SOURCE);
+      setSaveHint("saved");
     } catch (err) {
       dirtyRef.current = true;
       toastRef.current.error(errorMessage(err));
@@ -62,12 +64,17 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
 
   const scheduleSave = useCallback(() => {
     dirtyRef.current = true;
+    setSaveHint("idle");
     clearTimer();
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       void flushSave();
     }, SAVE_DELAY);
   }, [flushSave]);
+
+  const focusEditor = () => {
+    requestAnimationFrame(() => editorRef.current?.focus());
+  };
 
   /** 窗口被呼出：空白便签复用，否则新建。可被重复调用，同一时刻只会有一次创建。 */
   const prepareForShow = useCallback((): Promise<void> => {
@@ -76,7 +83,7 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
       const current = noteRef.current;
       if (current && isBlank(current) && !dirtyRef.current) {
         setMode("edit");
-        requestAnimationFrame(() => textareaRef.current?.focus());
+        focusEditor();
         return;
       }
       try {
@@ -85,7 +92,7 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
         noteRef.current = created;
         setNote(created);
         setMode("edit");
-        requestAnimationFrame(() => textareaRef.current?.focus());
+        focusEditor();
       } catch (err) {
         toastRef.current.error(errorMessage(err));
       }
@@ -193,22 +200,10 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
     scheduleSave();
   };
 
-  const insertSnippets = (snippets: string[]) => {
-    const current = noteRef.current;
-    const textarea = textareaRef.current;
-    if (!current || !textarea || snippets.length === 0) return;
-    const { value, cursor } = insertAtCursor(
-      current.content,
-      textarea.selectionStart,
-      textarea.selectionEnd,
-      snippets.join("\n"),
-    );
-    updateContent(value);
-    requestAnimationFrame(() => {
-      textarea.focus();
-      textarea.setSelectionRange(cursor, cursor);
-    });
-  };
+  const insertSnippets = useCallback((snippets: string[]) => {
+    if (snippets.length === 0 || !noteRef.current) return;
+    editorRef.current?.insertText(snippets.join("\n"));
+  }, []);
 
   // 原生拖放：拖入的图片文件拷贝进便签资源目录并插入链接（只在编辑态接收）
   useFileDrop(mode === "edit" ? (note?.id ?? null) : null, insertSnippets, (message) =>
@@ -220,14 +215,9 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
     await hideQuickWindow().catch(() => {});
   };
 
-  const onPaste = (event: React.ClipboardEvent) => {
-    const data = event.clipboardData;
-    const hasImage = Array.from(data?.items ?? []).some(
-      (item) => item.kind === "file" && item.type.startsWith("image/"),
-    );
-    if (!hasImage) return;
-    event.preventDefault();
-    void insertImage.insertFromDataTransfer(data).then(insertSnippets);
+  const toggleMode = () => {
+    void flushSave();
+    setMode((m) => (m === "edit" ? "preview" : "edit"));
   };
 
   return (
@@ -247,33 +237,38 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
           void getCurrentWindow().startDragging().catch(() => {});
         }}
       >
-        <span className="quick-title">快捷便签</span>
-        <span style={{ flex: 1 }} />
+        <span className="quick-brand">
+          <span className="brand-dot" />
+          快捷便签
+        </span>
+        <span className="quick-header-spacer" />
         <button
-          className={`quick-text-btn${mode === "preview" ? " active" : ""}`}
-          title={mode === "edit" ? "预览 Markdown" : "返回编辑"}
-          onClick={() => {
-            void flushSave();
-            setMode((m) => (m === "edit" ? "preview" : "edit"));
-          }}
+          className={`quick-tool-btn${mode === "preview" ? " active" : ""}`}
+          title={mode === "edit" ? "预览排版" : "返回编辑"}
+          aria-label={mode === "edit" ? "预览排版" : "返回编辑"}
+          onClick={toggleMode}
         >
-          {mode === "edit" ? "预览" : "编辑"}
+          {mode === "edit" ? <IconEye size={16} /> : <IconEdit size={15} />}
         </button>
         <button
-          className="icon-btn"
-          title="插入图片（或直接粘贴截图）"
+          className="quick-tool-btn"
+          title="插入图片（也可直接粘贴截图或拖入图片）"
+          aria-label="插入图片"
           disabled={insertImage.busy || !note}
           onClick={() => {
             setMode("edit");
             insertImage.pickImage();
           }}
         >
-          图
+          <IconImage size={16} />
         </button>
-        <button className="icon-btn" title="收起 (Esc)" onClick={() => void hideWindow()}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-            <path d="m6 6 12 12M18 6 6 18" />
-          </svg>
+        <button
+          className="quick-tool-btn subtle"
+          title="收起 (Esc)"
+          aria-label="收起"
+          onClick={() => void hideWindow()}
+        >
+          <IconClose size={15} />
         </button>
         <input
           ref={insertImage.inputRef}
@@ -295,22 +290,24 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
             )}
           </div>
         ) : (
-          <textarea
-            ref={textareaRef}
-            className="quick-input"
-            placeholder="随手记点什么…（支持 Markdown，可直接粘贴截图或拖入图片）"
+          <MarkdownEditor
+            ref={editorRef}
             value={note?.content ?? ""}
-            disabled={!note}
-            spellCheck={false}
-            onChange={(e) => updateContent(e.target.value)}
-            onPaste={onPaste}
+            dataDir={dataDir}
+            placeholder="随手记点什么…（支持 Markdown，可直接粘贴截图或拖入图片）"
+            onChange={updateContent}
             onBlur={() => void flushSave()}
+            onPasteImages={(data) => {
+              void insertImage.insertFromDataTransfer(data).then(insertSnippets);
+            }}
           />
         )}
       </div>
 
       <div className="quick-footer">
-        <span className="quick-hint">自动保存 · 空便签自动清理</span>
+        <span className="quick-hint">
+          {saveHint === "saved" ? "已自动保存" : "自动保存 · 空便签自动清理"}
+        </span>
         <span>{note ? countWords(note.content) : 0} 字</span>
       </div>
     </div>

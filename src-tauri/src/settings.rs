@@ -34,6 +34,9 @@ pub struct Settings {
     /// 主窗口点击关闭时是否最小化到托盘。
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// 自定义数据目录；None 或空字符串表示使用默认应用数据目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
 }
 
 impl Default for Settings {
@@ -42,6 +45,7 @@ impl Default for Settings {
             theme: default_theme(),
             shortcut: default_shortcut(),
             close_to_tray: true,
+            data_dir: None,
         }
     }
 }
@@ -52,10 +56,15 @@ impl Settings {
             "light" | "dark" | "system" => self.theme,
             _ => default_theme(),
         };
+        let data_dir = self
+            .data_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             theme,
             shortcut: self.shortcut.trim().to_string(),
             close_to_tray: self.close_to_tray,
+            data_dir,
         }
     }
 }
@@ -150,12 +159,14 @@ mod tests {
                 theme: "neon".into(),
                 shortcut: "  Alt+Space ".into(),
                 close_to_tray: false,
+                data_dir: Some("  ".into()),
             },
         )
         .unwrap();
         assert_eq!(saved.theme, "system");
         assert_eq!(saved.shortcut, "Alt+Space");
         assert!(!saved.close_to_tray);
+        assert_eq!(saved.data_dir, None);
         assert_eq!(load_settings(&dir), saved);
         fs::remove_dir_all(dir).ok();
     }

@@ -39,6 +39,10 @@ export function getDataDir(): Promise<string> {
   return invoke("notes_data_dir");
 }
 
+export function getDefaultDataDir(): Promise<string> {
+  return invoke("data_dir_default");
+}
+
 export function importMarkdown(path: string, source: string): Promise<Note> {
   return invoke("notes_import_markdown", { path, source });
 }

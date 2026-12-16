@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Settings, ThemeOption } from "../types";
+import { getDataDir, getDefaultDataDir } from "../features/notes/api";
 import { IconClose, IconMonitor, IconMoon, IconSettings, IconSun } from "./Icons";
 
 interface SettingsPanelProps {
@@ -17,10 +20,31 @@ const THEME_OPTIONS: { value: ThemeOption; label: string; icon: typeof IconSun }
 export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProps) {
   const [shortcutDraft, setShortcutDraft] = useState(settings?.shortcut ?? "");
   const [shortcutBusy, setShortcutBusy] = useState(false);
+  const [currentDir, setCurrentDir] = useState("");
+  const [defaultDir, setDefaultDir] = useState("");
+  const [dirBusy, setDirBusy] = useState(false);
 
   useEffect(() => {
     setShortcutDraft(settings?.shortcut ?? "");
   }, [settings?.shortcut]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [cur, def] = await Promise.all([getDataDir(), getDefaultDataDir()]);
+        if (!cancelled) {
+          setCurrentDir(cur);
+          setDefaultDir(def);
+        }
+      } catch {
+        // 忽略
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [settings?.dataDir]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -32,6 +56,8 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
 
   if (!settings) return null;
 
+  const isCustom = !!settings.dataDir;
+
   async function applyShortcut() {
     if (shortcutBusy) return;
     setShortcutBusy(true);
@@ -40,6 +66,44 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
     } finally {
       setShortcutBusy(false);
     }
+  }
+
+  async function chooseDataDir() {
+    if (dirBusy) return;
+    try {
+      const selected = await openDialog({
+        title: "选择便签存储目录",
+        directory: true,
+        multiple: false,
+        defaultPath: currentDir || defaultDir || undefined,
+      });
+      if (typeof selected !== "string" || !selected) return;
+      if (selected === currentDir) return;
+      setDirBusy(true);
+      try {
+        await onUpdate({ dataDir: selected });
+      } finally {
+        setDirBusy(false);
+      }
+    } catch {
+      // 取消选择或对话框不可用时忽略
+      setDirBusy(false);
+    }
+  }
+
+  async function resetDataDir() {
+    if (dirBusy) return;
+    setDirBusy(true);
+    try {
+      await onUpdate({ dataDir: null });
+    } finally {
+      setDirBusy(false);
+    }
+  }
+
+  function revealDir() {
+    if (!currentDir) return;
+    void revealItemInDir(currentDir).catch(() => {});
   }
 
   return (
@@ -69,6 +133,38 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
                 </button>
               ))}
             </div>
+          </div>
+
+          <div className="settings-field">
+            <div className="settings-label">存储位置</div>
+            <div className="dir-box">
+              <div className="dir-path" title={currentDir}>
+                {currentDir || "读取中…"}
+              </div>
+              <div className="dir-actions">
+                <button className="btn" onClick={() => revealDir()} disabled={!currentDir} title="在文件管理器中打开">
+                  打开
+                </button>
+                <button className="btn" onClick={() => void chooseDataDir()} disabled={dirBusy}>
+                  更改…
+                </button>
+              </div>
+            </div>
+            <div className="settings-desc">
+              {isCustom
+                ? "正在使用自定义目录。切换目录时会把当前便签与图片一并复制过去，原目录内容保留不删除。"
+                : "当前为默认目录（应用数据目录）。可更改为任意文件夹，方便同步或备份。"}
+            </div>
+            {isCustom && (
+              <div>
+                <button className="link-btn" onClick={() => void resetDataDir()} disabled={dirBusy}>
+                  恢复默认目录
+                </button>
+                <span className="settings-desc" style={{ marginLeft: 8 }}>
+                  {defaultDir}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="settings-field">
@@ -103,7 +199,8 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
             <div>
               <div className="settings-label">关闭主窗口时最小化到托盘</div>
               <div className="settings-desc">
-                关闭后应用仍在托盘运行，全局快捷键随时可用。关闭此项后，点关闭按钮会直接退出。
+                默认开启：点关闭后应用继续在后台运行，全局快捷键随时可用，从托盘菜单「退出」才会真正结束。
+                关闭此项后，点关闭按钮会直接退出。
               </div>
             </div>
             <button
@@ -116,7 +213,7 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
           </div>
 
           <div className="settings-desc">
-            便签与图片都保存在本机应用数据目录，不联网、不上传。修改会立即生效。
+            便签与图片都保存在本机存储位置，不联网、不上传。修改会立即生效。
           </div>
         </div>
         <div className="modal-footer">
