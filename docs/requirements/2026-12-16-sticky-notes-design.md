@@ -223,3 +223,16 @@ Project_0/
    - `desktop.rs`：`open_tree_tile` 复用唯一 `tile-tree` 窗口（280×360，置顶、无边框、不占任务栏，bounds 存 tiles.json `"tree"` 键）；关闭时清空 `treeTile.rootId`；`handle_window_event` 处理 `tile-tree` 关闭。`App.tsx` 先把 `tile-tree` 路由到 `TreeTileNote`，再匹配 `tile-<noteId>`。
    - `TreeTileNote.tsx`：树形列表（缩进引导线、折叠箭头、色条、桌面钉选标记），折叠调用 `board_set_collapsed` 只改单节点并写盘；监听 `board-changed`/`tree-tile-root-changed`/`notes-changed`；双击调用 `focus_note_in_board` 显示主窗口并广播 `tree-tile-focus-note`，主窗口切到脑图并居中该节点。
    - 冒烟验证（Xvfb + release 二进制）：切脑图自动适配视口并持久化、双击卡片编辑失焦保存卸载、拖拽吸附 + 树形重排、右键菜单、钉为迷你树磁贴（窗口创建/折叠写回 board.json/双击定位主窗口）、合并卡片（正文/标签/图片/拓扑）全部通过。
+
+
+## 13. 迭代记录（2026-12-17 下午）：问题修复 + 分组
+
+1. **编辑模式滚动条**：`.content-editor`/`.cm-editor-host` 补 `flex:1; min-height:0; overflow:hidden` 的 flex 高度约束，`.cm-scroller` 恢复滚动；快捷便签 `.quick-body .cm-editor-host` 同步修正。
+2. **预览保留换行**：新增 `preserveSoftLineBreaks`（`noteUtils.ts`，有单测）：渲染前把段内单换行转成行尾双空格硬换行；空行、围栏代码块、标题、分隔线、表格保持原样。`MarkdownPreview` 使用它，主窗口预览 / 快捷便签预览 / 磁贴同时生效。
+3. **拖到桌面**：新增 `useDragToDesktop`（列表卡片）与 `BoardWorkspace` 的拖出检测：指针拖出窗口外（clientX/Y 超出 innerWidth/Height）松手时用 `cursorPosition()` 取物理坐标，调用 `open_tile_window_at` 在该位置创建磁贴；列表右键菜单「固定到桌面磁贴」；`open_tile_window_at` 将磁贴左上角放在鼠标左上方并写入 `tiles.json` 记忆位置。能力文件新增 `core:window:allow-cursor-position`。
+4. **Windows 磁贴/窗口卡死**：根因是同步 Tauri 命令里直接 `WebviewWindowBuilder::build()` 在 Windows 上创建 WebView2 窗口会阻塞主线程（Tauri 文档明确要求窗口创建用 async 命令/独立线程）。修复：`open_tile_window`、`open_tile_window_at`、`open_tree_tile` 改为 `async fn`；`dispatch_toggle_quick` 改为在独立线程调用 `toggle_quick_window`。这样磁贴/迷你树/快捷便签窗口创建不再阻塞事件循环。
+5. **分组**：
+   - 新增 `groups.rs`（`groups.json`：`{version, groups:[{id,name,createdAt}]}`，含规范化与 3 项单测）；`store.rs` 的 `Note/NoteMeta` 增加 `groupId: Option<String>`（serde default 兼容旧数据），`NotePatch` 不变，新增 `create_in_group / set_note_group / set_group_for_notes`（含单测）。
+   - 分组脑图：`board.rs` 新增 `boards/<groupId>.json` 路径与 `load_board_for / save_board_for / remove_board_for`；`AppState.board` 改为 `boards: Mutex<HashMap<String, Board>>`（key 空串 = 未分组），启动/切换数据目录时 `load_all_boards` 载入全部分组并按组内便签清理；`board_get/save/sanitize` 增加 `group` 参数；`notes_set_group` 在切换分组时同步把节点从旧组脑图移到新组脑图；`notes_merge` 跨组合并只移除源节点；`groups_delete` 把组内便签移回未分组并删除分组脑图文件。
+   - 前端：MainWindow 增加 `groups` 状态、侧栏「分组」区（未分组 + 各分组 + 新建分组，右键重命名/删除）、`PromptDialog` 输入弹窗；当前分组过滤便签列表与标签；脑图使用 `group={activeGroup}` 且 `key` 使切换分组时重挂载重新加载 board；编辑区标签行左侧「所属分组」下拉；便签列表右键菜单「固定到桌面磁贴 / 移动到分组」；迷你树磁贴改为 `tree_tile_get` 读取当前钉选根所在分组，双击聚焦事件带 `group` 使主窗口切到对应分组脑图。
+   - 冒烟验证（Xvfb + release）：新建分组 `PCB notes` → 新建便签自动归属该分组 → 切到脑图后生成 `boards/<groupId>.json` 并自动适配视口；编辑器滚动与预览换行截图确认。

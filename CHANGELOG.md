@@ -5,6 +5,20 @@
 ## [Unreleased]
 
 ### Added
+- 便签分组：侧栏新增「分组」区，可新建/右键重命名/删除分组；不同分组拥有独立的便签列表与独立脑图（未分组用 `board.json`，分组用 `boards/<groupId>.json`，分组元数据存 `groups.json`，便签 JSON 增加 `groupId` 字段，旧数据默认未分组）
+  - 在某个分组下「新建便签」/导入会自动归属该分组；编辑区标签行左侧可切换便签所属分组；便签列表右键菜单支持「移动到分组」「固定到桌面磁贴」
+  - 删除分组时组内便签移回「未分组」，该分组脑图文件删除；迷你树磁贴可钉住任意分组的节点，双击后主窗口自动切到对应分组脑图并定位
+- 拖到桌面：按住主窗口便签列表中的卡片（或脑图中拖动卡片）移出应用窗口后松手，会在鼠标位置生成桌面磁贴；也可通过列表右键「固定到桌面磁贴」。
+- 后端新增 `groups_list / groups_create / groups_rename / groups_delete`、`notes_set_group`、`open_tile_window_at`、`tree_tile_get`；`board_get / board_save / board_sanitize` 增加 `group` 参数
+
+### Fixed
+- 编辑模式没有滚动条：为 `.content-editor / .cm-editor-host` 补齐 flex 约束高度，`.cm-scroller` 正常滚动
+- 预览模式把便签里的段内换行全部折叠成了一整段：渲染前把段内单换行转为 Markdown 硬换行（空行、代码块、标题、表格、列表保持原样），磁贴预览同样生效
+- 桌面迷你树磁贴内双击节点、快捷便签呼出时在 Windows 上创建 WebView2 窗口可能阻塞主线程导致卡死的问题：窗口创建/打开类命令改为 `async` 命令，全局快捷键呼出快捷便签改在独立线程执行
+- 点击主窗口「固定到桌面磁贴」卡死/拖不动关不掉：根因同上是同步命令里创建 WebView2 窗口导致主线程死锁，现已改为 async
+- 编辑器内嵌图片（Typora 式图片 + 路径）补齐样式（此前缺少样式导致图片与路径排版异常）
+
+### Added
 - 脑图式自由组合（「便签｜脑图」双态）：
   - 数据层：新增 `board.json` 拓扑索引（节点坐标、`parentId`、`collapsed`、自由连线 `edges`、`pinned`、视口），与便签正文存储解耦；新增命令 `notes_merge`、`board_get`、`board_save`、`board_sanitize`、`board_set_collapsed`、`open_tree_tile`、`close_tree_tile`、`focus_note_in_board`，广播 `board-changed` 事件；桌面单便签磁贴与 `pinned` 状态双向同步；删除/合并便签时自动清理拓扑
   - 脑图画布（`src/features/board/`，懒加载独立 chunk）：平移/缩放、卡片 `translate3d` 定位 + 单张 SVG 贝塞尔连线（拖动时只重绘关联边）、视口裁剪、缩放 `< 60%` 时 LOD 降级、拖动卡片吸附为子节点并自动树形重排、折叠/展开、解除父子、自由连线（双击删除）、一键树形整理、卡片右键菜单、合并卡片
