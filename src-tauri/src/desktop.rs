@@ -1,5 +1,6 @@
 //! 桌面集成：托盘、全局快捷键、主窗口/快捷便签/磁贴窗口的创建与控制。
 
+use crate::board;
 use crate::error::AppError;
 use crate::settings::{self, TileBounds};
 use crate::shortcut::{self, Key};
@@ -16,6 +17,14 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut}
 const MAIN_LABEL: &str = "main";
 const QUICK_LABEL: &str = "quick";
 const TILE_PREFIX: &str = "tile-";
+/// 桌面迷你树磁贴：全局唯一的复用窗口（label 同时匹配 tile-* 权限）
+const TREE_TILE_LABEL: &str = "tile-tree";
+/// tiles.json 中记录迷你树磁贴位置大小的 key
+const TREE_TILE_KEY: &str = "tree";
+const TREE_TILE_DEFAULT_WIDTH: f64 = 280.0;
+const TREE_TILE_DEFAULT_HEIGHT: f64 = 360.0;
+const TREE_TILE_MIN_WIDTH: f64 = 200.0;
+const TREE_TILE_MIN_HEIGHT: f64 = 160.0;
 const TILE_DEFAULT_WIDTH: f64 = 300.0;
 const TILE_DEFAULT_HEIGHT: f64 = 260.0;
 const TILE_MIN_WIDTH: f64 = 200.0;
@@ -146,6 +155,8 @@ pub fn open_tile_window(app: &AppHandle, note_id: &str) -> Result<(), AppError> 
     let data_dir = current_data_dir(app);
     let layout = settings::load_tile_layout(&data_dir);
 
+    set_node_pinned(app, note_id, true);
+
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title("素笺 · 磁贴")
         .inner_size(TILE_DEFAULT_WIDTH, TILE_DEFAULT_HEIGHT)
@@ -196,6 +207,122 @@ pub fn close_tile_window(app: &AppHandle, note_id: &str) {
     }
     let data_dir = current_data_dir(app);
     let _ = settings::remove_tile_bounds(&data_dir, note_id);
+    set_node_pinned(app, note_id, false);
+    close_tree_tile_if_root(app, note_id);
+}
+
+/// 单便签磁贴开/关与 board 节点 pinned 状态双向同步。
+fn set_node_pinned(app: &AppHandle, note_id: &str, pinned: bool) {
+    let state = app.state::<AppState>();
+    let Ok(data_dir) = state.current_data_dir() else {
+        return;
+    };
+    let Ok(mut guard) = state.board.lock() else {
+        return;
+    };
+    if !guard.has_node(note_id) {
+        if !pinned {
+            return;
+        }
+        let (x, y) = board::default_position(note_id);
+        let node = guard.ensure_node(note_id, x, y);
+        node.pinned = true;
+    } else if let Some(node) = guard.nodes.get_mut(note_id) {
+        if node.pinned == pinned {
+            return;
+        }
+        node.pinned = pinned;
+    }
+    let _ = board::save_board(&data_dir, &guard);
+    let _ = app.emit("board-changed", "desktop");
+}
+
+/// 若迷你树磁贴正钉着该便签，删除便签时一并关闭它。
+fn close_tree_tile_if_root(app: &AppHandle, note_id: &str) {
+    let state = app.state::<AppState>();
+    let is_root = state
+        .board
+        .lock()
+        .map(|board| board.tree_tile.root_id.as_deref() == Some(note_id))
+        .unwrap_or(false);
+    if is_root {
+        close_tree_tile(app);
+    }
+}
+
+/// 打开或复用唯一的桌面迷你树磁贴窗口，并把钉选根节点写入 board。
+pub fn open_tree_tile(app: &AppHandle, root_id: &str) -> Result<(), AppError> {
+    {
+        let state = app.state::<AppState>();
+        let data_dir = state.current_data_dir()?;
+        let mut guard = state
+            .board
+            .lock()
+            .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+        if !guard.has_node(root_id) {
+            let (x, y) = board::default_position(root_id);
+            guard.ensure_node(root_id, x, y);
+        }
+        guard.tree_tile.root_id = Some(root_id.to_string());
+        board::save_board(&data_dir, &guard)?;
+    }
+    let _ = app.emit("board-changed", "desktop");
+
+    if let Some(window) = app.get_webview_window(TREE_TILE_LABEL) {
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = app.emit_to(TREE_TILE_LABEL, "tree-tile-root-changed", root_id);
+        return Ok(());
+    }
+
+    let data_dir = current_data_dir(app);
+    let layout = settings::load_tile_layout(&data_dir);
+    let window = WebviewWindowBuilder::new(app, TREE_TILE_LABEL, WebviewUrl::App("index.html".into()))
+        .title("素笺 · 分支磁贴")
+        .inner_size(TREE_TILE_DEFAULT_WIDTH, TREE_TILE_DEFAULT_HEIGHT)
+        .min_inner_size(TREE_TILE_MIN_WIDTH, TREE_TILE_MIN_HEIGHT)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(true)
+        .shadow(false)
+        .visible(false)
+        .build()?;
+    match layout.get(TREE_TILE_KEY) {
+        Some(bounds) => {
+            let _ = window.set_position(LogicalPosition::<f64>::new(bounds.x, bounds.y));
+            let _ = window.set_size(LogicalSize::<f64>::new(
+                bounds.width.max(TREE_TILE_MIN_WIDTH),
+                bounds.height.max(TREE_TILE_MIN_HEIGHT),
+            ));
+        }
+        None => {
+            if let Some(position) = default_tile_position(app) {
+                let _ = window.set_position(position);
+            }
+        }
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// 关闭迷你树磁贴窗口并清空 board 里的钉选根节点。
+pub fn close_tree_tile(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(TREE_TILE_LABEL) {
+        let _ = window.close();
+    }
+    let state = app.state::<AppState>();
+    let Ok(data_dir) = state.current_data_dir() else {
+        return;
+    };
+    if let Ok(mut guard) = state.board.lock() {
+        if guard.tree_tile.root_id.take().is_some() {
+            let _ = board::save_board(&data_dir, &guard);
+            let _ = app.emit("board-changed", "desktop");
+        }
+    }
+    let _ = settings::remove_tile_bounds(&data_dir, TREE_TILE_KEY);
 }
 
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
@@ -225,11 +352,28 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             let _ = window.hide();
             let _ = app.emit("quick-window-hidden", ());
         }
+        WindowEvent::CloseRequested { .. } if label == TREE_TILE_LABEL => {
+            save_tile_bounds(window, &label);
+            let state = app.state::<AppState>();
+            if let Ok(data_dir) = state.current_data_dir() {
+                if let Ok(mut guard) = state.board.lock() {
+                    if guard.tree_tile.root_id.take().is_some() {
+                        let _ = board::save_board(&data_dir, &guard);
+                        let _ = app.emit("board-changed", "desktop");
+                    }
+                }
+            }
+        }
         WindowEvent::CloseRequested { .. } | WindowEvent::Moved(_) | WindowEvent::Resized(_)
             if label.starts_with(TILE_PREFIX) =>
         {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 save_tile_bounds(window, &label);
+                if let Some(note_id) = label.strip_prefix(TILE_PREFIX) {
+                    if note_id != TREE_TILE_KEY {
+                        set_node_pinned(app, note_id, false);
+                    }
+                }
             } else {
                 save_tile_bounds_throttled(window, &label);
             }
@@ -279,6 +423,7 @@ fn save_tile_bounds_throttled(window: &Window, label: &str) {
 }
 
 fn save_tile_bounds(window: &Window, label: &str) {
+    // 迷你树磁贴 label 为 `tile-tree`，strip 后恰好就是 tiles.json 里的 "tree" 键
     let Some(note_id) = label.strip_prefix(TILE_PREFIX) else {
         return;
     };

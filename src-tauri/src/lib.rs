@@ -1,5 +1,6 @@
 //! 素笺后端入口：状态管理、Tauri 命令、插件与事件。
 
+mod board;
 mod desktop;
 mod error;
 mod settings;
@@ -26,6 +27,8 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     /// 磁贴窗口移动/缩放事件的节流时间戳：window label -> 上次保存时间
     pub tile_save_last: Mutex<HashMap<String, Instant>>,
+    /// 脑图拓扑（board.json）的内存副本；桌面模式不读写也不加载正文
+    pub board: Mutex<board::Board>,
 }
 
 impl AppState {
@@ -80,8 +83,57 @@ fn notes_save(
 fn notes_delete(app: AppHandle, state: State<AppState>, id: String, source: Option<String>) -> Result<(), AppError> {
     state.store()?.delete(&id)?;
     desktop::close_tile_window(&app, &id);
+    remove_note_from_board_and_emit(&app, &state, &id)?;
     emit_changed(&app, &id, "deleted", source.as_deref());
     Ok(())
+}
+
+/// 便签删除或合并后，从 board 里移除节点并落盘、广播。
+fn remove_note_from_board_and_emit(app: &AppHandle, state: &State<AppState>, id: &str) -> Result<(), AppError> {
+    let data_dir = state.current_data_dir()?;
+    let changed = {
+        let mut guard = state
+            .board
+            .lock()
+            .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+        if guard.nodes.contains_key(id) {
+            board::remove_note_from_board(&mut guard, id);
+            board::save_board(&data_dir, &guard)?;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        let _ = app.emit("board-changed", "");
+    }
+    Ok(())
+}
+
+/// 把 source 合并进 target：便签内容合并 + 脑图拓扑整理。
+#[tauri::command]
+fn notes_merge(
+    app: AppHandle,
+    state: State<AppState>,
+    source_id: String,
+    target_id: String,
+    source: Option<String>,
+) -> Result<NoteMeta, AppError> {
+    let meta = state.store()?.merge_notes(&source_id, &target_id)?;
+    desktop::close_tile_window(&app, &source_id);
+    {
+        let data_dir = state.current_data_dir()?;
+        let mut guard = state
+            .board
+            .lock()
+            .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+        board::merge_nodes_in_board(&mut guard, &source_id, &target_id);
+        let _ = board::save_board(&data_dir, &guard);
+    }
+    let _ = app.emit("board-changed", "");
+    emit_changed(&app, &source_id, "deleted", source.as_deref());
+    emit_changed(&app, &target_id, "saved", source.as_deref());
+    Ok(meta)
 }
 
 #[tauri::command]
@@ -140,7 +192,60 @@ fn notes_import_image(state: State<AppState>, note_id: String, source_path: Stri
     state.store()?.import_image(&note_id, &PathBuf::from(source_path))
 }
 
+// ---------- 脑图 board 命令 ----------
+
+#[tauri::command]
+fn board_get(state: State<AppState>) -> Result<board::Board, AppError> {
+    state
+        .board
+        .lock()
+        .map(|guard| guard.clone())
+        .map_err(|_| AppError::new("state", "脑图状态锁失效"))
+}
+
+/// 保存脑图拓扑。写入前用当前便签列表做一次 sanitize，避免悬空引用。
+#[tauri::command]
+fn board_save(app: AppHandle, state: State<AppState>, board: board::Board, source: Option<String>) -> Result<board::Board, AppError> {
+    let store = state.store()?;
+    let valid: std::collections::HashSet<String> = store
+        .list()?
+        .into_iter()
+        .map(|meta| meta.id)
+        .collect();
+    let cleaned = board::sanitize_board(board, &valid);
+    let data_dir = state.current_data_dir()?;
+    board::save_board(&data_dir, &cleaned)?;
+    if let Ok(mut guard) = state.board.lock() {
+        *guard = cleaned.clone();
+    }
+    let _ = app.emit("board-changed", source.unwrap_or_default());
+    Ok(cleaned)
+}
+
+/// 从指定便签开始把 board.json 与便签现状对齐（清除悬空节点/连线、断开环）。
+#[tauri::command]
+fn board_sanitize(state: State<AppState>) -> Result<board::Board, AppError> {
+    let store = state.store()?;
+    let valid: std::collections::HashSet<String> = store
+        .list()?
+        .into_iter()
+        .map(|meta| meta.id)
+        .collect();
+    let data_dir = state.current_data_dir()?;
+    let mut guard = state
+        .board
+        .lock()
+        .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+    let cleaned = board::sanitize_board(guard.clone(), &valid);
+    if cleaned != *guard {
+        board::save_board(&data_dir, &cleaned)?;
+        *guard = cleaned.clone();
+    }
+    Ok(cleaned)
+}
+
 // ---------- 设置命令 ----------
+
 
 #[tauri::command]
 fn settings_get(state: State<AppState>) -> Result<Settings, AppError> {
@@ -241,6 +346,19 @@ fn switch_data_dir(app: &AppHandle, state: &AppState, target: &Option<String>) -
             .map_err(|_| AppError::new("state", "存储状态锁失效"))?;
         *store = NoteStore::new(&next_dir);
     }
+    // 切目录后重新载入该目录下的 board.json，并用新目录的便签列表对齐一次
+    let reloaded = board::load_board(&next_dir);
+    let valid_ids: std::collections::HashSet<String> = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.list().ok())
+        .map(|list| list.into_iter().map(|m| m.id).collect())
+        .unwrap_or_default();
+    let reloaded = board::sanitize_board(reloaded, &valid_ids);
+    if let Ok(mut guard) = state.board.lock() {
+        *guard = reloaded;
+    }
     {
         let mut dir = state
             .data_dir
@@ -248,6 +366,7 @@ fn switch_data_dir(app: &AppHandle, state: &AppState, target: &Option<String>) -
             .map_err(|_| AppError::new("state", "数据目录状态锁失效"))?;
         *dir = next_dir;
     }
+    let _ = app.emit("board-changed", "data-dir");
     Ok(())
 }
 
@@ -261,6 +380,43 @@ fn open_tile_window(app: AppHandle, note_id: String) -> Result<(), AppError> {
 #[tauri::command]
 fn hide_quick_window(app: AppHandle) -> Result<(), AppError> {
     desktop::hide_quick_window(&app);
+    Ok(())
+}
+
+// ---------- 桌面迷你树磁贴命令 ----------
+
+#[tauri::command]
+fn open_tree_tile(app: AppHandle, root_id: String) -> Result<(), AppError> {
+    desktop::open_tree_tile(&app, &root_id)
+}
+
+#[tauri::command]
+fn close_tree_tile(app: AppHandle) -> Result<(), AppError> {
+    desktop::close_tree_tile(&app);
+    Ok(())
+}
+
+/// 迷你树磁贴里双击节点：显示主窗口并通知它切到脑图、聚焦该便签。
+#[tauri::command]
+fn focus_note_in_board(app: AppHandle, note_id: String) -> Result<(), AppError> {
+    desktop::show_main_window(&app);
+    let _ = app.emit("tree-tile-focus-note", note_id);
+    Ok(())
+}
+
+/// 迷你树磁贴折叠/展开节点：直接改 board 对应节点并广播（供磁贴写回，避免整 board 覆盖）。
+#[tauri::command]
+fn board_set_collapsed(app: AppHandle, state: State<AppState>, note_id: String, collapsed: bool, source: Option<String>) -> Result<(), AppError> {
+    let data_dir = state.current_data_dir()?;
+    let mut guard = state
+        .board
+        .lock()
+        .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+    if let Some(node) = guard.nodes.get_mut(&note_id) {
+        node.collapsed = collapsed;
+        board::save_board(&data_dir, &guard)?;
+        let _ = app.emit("board-changed", source.unwrap_or_default());
+    }
     Ok(())
 }
 
@@ -325,12 +481,22 @@ pub fn run() {
                 let _ = scope.allow_directory(&data_dir, true);
             }
 
+            let store_for_board = NoteStore::new(&data_dir);
+            let initial_board = board::load_board(&data_dir);
+            // 启动时对齐一次：清理文件里可能残留的悬空引用（不写盘，除非后续保存）
+            let valid_ids: std::collections::HashSet<String> = store_for_board
+                .list()
+                .map(|list| list.into_iter().map(|m| m.id).collect())
+                .unwrap_or_default();
+            let initial_board = board::sanitize_board(initial_board, &valid_ids);
+
             app.manage(AppState {
                 default_data_dir,
                 data_dir: Mutex::new(data_dir.clone()),
-                store: Mutex::new(NoteStore::new(&data_dir)),
+                store: Mutex::new(store_for_board),
                 settings: Mutex::new(loaded_settings),
                 tile_save_last: Mutex::new(HashMap::new()),
+                board: Mutex::new(initial_board),
             });
 
             desktop::setup(app)?;
@@ -345,6 +511,10 @@ pub fn run() {
             notes_create,
             notes_save,
             notes_delete,
+            notes_merge,
+            board_get,
+            board_save,
+            board_sanitize,
             notes_data_dir,
             data_dir_default,
             notes_search,
@@ -356,6 +526,10 @@ pub fn run() {
             settings_set,
             open_tile_window,
             hide_quick_window,
+            open_tree_tile,
+            close_tree_tile,
+            focus_note_in_board,
+            board_set_collapsed,
             quit_now,
         ])
         .run(tauri::generate_context!())

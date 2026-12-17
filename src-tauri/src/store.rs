@@ -393,6 +393,89 @@ impl NoteStore {
         Ok(note.meta())
     }
 
+    /// 把 `source_id` 合并进 `target_id`：source 正文追加到 target 末尾（带来源标题），
+    /// 标签取并集，source 引用的图片复制到 target 的 assets 目录并重写链接，最后删除 source。
+    /// 返回更新后的 target 元数据。
+    pub fn merge_notes(&self, source_id: &str, target_id: &str) -> Result<NoteMeta, AppError> {
+        if source_id == target_id {
+            return Err(AppError::new("merge", "不能把便签合并到它自己"));
+        }
+        let source = self.get(source_id)?;
+        let mut target = self.get(target_id)?;
+
+        let source_prefix = format!("{}/{}/", ASSETS_DIR, safe_id(source_id));
+        let rewritten = self.copy_source_assets(&source_id, &target_id, &source.content, &source_prefix)?;
+
+        // 合并标签（去重）
+        for tag in source.tags {
+            if !target.tags.iter().any(|existing| existing == &tag) {
+                target.tags.push(tag);
+            }
+        }
+        target.tags = normalize_tags(target.tags);
+
+        let heading = if source.title.trim().is_empty() {
+            "## 合并的便签".to_string()
+        } else {
+            format!("## {}", source.title.trim())
+        };
+        let merged_part = format!("{heading}\n\n{}", rewritten.trim_end());
+        if target.content.trim().is_empty() {
+            target.content = merged_part;
+        } else {
+            target.content = format!("{}\n\n---\n\n{merged_part}", target.content.trim_end());
+        }
+        target.updated_at = now_ms();
+        write_note_file(&self.note_path(target_id), &target)?;
+        self.delete(source_id)?;
+        Ok(target.meta())
+    }
+
+    /// 把 source 的图片复制进 target 的 assets 目录，并把正文里指向 source 图片的相对路径改写为 target 的路径。
+    fn copy_source_assets(
+        &self,
+        source_id: &str,
+        target_id: &str,
+        content: &str,
+        source_prefix: &str,
+    ) -> Result<String, AppError> {
+        let source_dir = self.note_assets_dir(source_id);
+        if !source_prefix.is_empty() && content.contains(source_prefix) && source_dir.exists() {
+            let target_dir = self.note_assets_dir(target_id);
+            fs::create_dir_all(&target_dir)?;
+            let mut out = String::with_capacity(content.len());
+            let mut rest = content;
+            while let Some(idx) = rest.find(source_prefix) {
+                out.push_str(&rest[..idx]);
+                rest = &rest[idx + source_prefix.len()..];
+                // 取到路径结束（空白、括号、引号为止）
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ']'))
+                    .unwrap_or(rest.len());
+                let file_name = &rest[..end];
+                let source_file = source_dir.join(file_name);
+                if !file_name.is_empty()
+                    && !file_name.contains('/')
+                    && !file_name.contains('\\')
+                    && source_file.exists()
+                {
+                    let dest_name = format!("{}-{}", Uuid::new_v4().simple(), file_name);
+                    fs::copy(&source_file, target_dir.join(&dest_name))?;
+                    out.push_str(&format!("{ASSETS_DIR}/{}/{dest_name}", safe_id(target_id)));
+                } else {
+                    // 找不到文件时保留原路径，避免静默丢图
+                    out.push_str(source_prefix);
+                    out.push_str(file_name);
+                }
+                rest = &rest[end..];
+            }
+            out.push_str(rest);
+            Ok(out)
+        } else {
+            Ok(content.to_string())
+        }
+    }
+
     pub fn delete(&self, id: &str) -> Result<(), AppError> {
         let path = self.note_path(id);
         if !path.exists() {
@@ -949,5 +1032,86 @@ mod tests {
         migrate_data_dir(&target, &target).unwrap();
         fs::remove_dir_all(dir).ok();
         fs::remove_dir_all(target).ok();
+    }
+
+    #[test]
+    fn merge_notes_combines_content_tags_and_assets() {
+        let (store, dir) = temp_store("merge");
+        let source = store.create().unwrap();
+        let target = store.create().unwrap();
+        let rel_s = store.save_image_bytes(&source.id, b"src-img", "png").unwrap();
+        let rel_t = store.save_image_bytes(&target.id, b"tgt-img", "png").unwrap();
+        store
+            .save(
+                &target.id,
+                NotePatch {
+                    title: Some("主便签".into()),
+                    content: Some(format!("主内容\n![t]({rel_t})")),
+                    tags: Some(vec!["共同".into(), "主标签".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .save(
+                &source.id,
+                NotePatch {
+                    title: Some("被合并".into()),
+                    content: Some(format!("附加内容\n![s]({rel_s}) 结尾")),
+                    tags: Some(vec!["共同".into(), "副标签".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let meta = store.merge_notes(&source.id, &target.id).unwrap();
+        assert!(meta.title == "主便签");
+        assert_eq!(meta.tags.len(), 3);
+        assert!(meta.tags.contains(&"副标签".to_string()));
+
+        let merged = store.get(&target.id).unwrap();
+        assert!(merged.content.contains("主内容"));
+        assert!(merged.content.contains("附加内容"));
+        assert!(merged.content.contains("## 被合并"));
+        assert!(merged.content.contains("---"));
+        // source 的图片被复制到 target 的 assets 目录并重写链接
+        assert!(!merged.content.contains(&rel_s));
+        assert!(merged.content.contains(&format!("assets/{}/", target.id)));
+        assert!(merged.content.contains("结尾"));
+        // source 及其资源目录被删除
+        assert!(store.get(&source.id).is_err());
+        assert!(!dir.join(format!("assets/{}", source.id)).exists());
+        // target 原有图片仍可用
+        assert!(dir.join(&rel_t).exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn merge_notes_rejects_self_merge() {
+        let (store, dir) = temp_store("merge-self");
+        let note = store.create().unwrap();
+        assert!(store.merge_notes(&note.id, &note.id).is_err());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn merge_into_empty_target_has_no_separator() {
+        let (store, dir) = temp_store("merge-empty");
+        let source = store.create().unwrap();
+        let target = store.create().unwrap();
+        store
+            .save(
+                &source.id,
+                NotePatch {
+                    content: Some("only source".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.merge_notes(&source.id, &target.id).unwrap();
+        let merged = store.get(&target.id).unwrap();
+        assert!(merged.content.contains("only source"));
+        assert!(!merged.content.contains("---"));
+        fs::remove_dir_all(dir).ok();
     }
 }
