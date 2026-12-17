@@ -3,14 +3,15 @@
 mod board;
 mod desktop;
 mod error;
+mod groups;
 mod settings;
 mod shortcut;
 mod store;
 
 use error::AppError;
 use settings::Settings;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 use store::{Note, NoteMeta, NotePatch, NoteStore};
@@ -27,8 +28,9 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     /// 磁贴窗口移动/缩放事件的节流时间戳：window label -> 上次保存时间
     pub tile_save_last: Mutex<HashMap<String, Instant>>,
-    /// 脑图拓扑（board.json）的内存副本；桌面模式不读写也不加载正文
-    pub board: Mutex<board::Board>,
+    /// 脑图拓扑的内存副本：key 为分组 id，空串表示未分组（board.json）。
+    /// 分组脑图存于 `boards/<groupId>.json`；桌面模式不读写也不加载正文
+    pub boards: Mutex<HashMap<String, board::Board>>,
 }
 
 impl AppState {
@@ -45,6 +47,78 @@ impl AppState {
             .map(|guard| guard.clone())
             .map_err(|_| AppError::new("state", "数据目录状态锁失效"))
     }
+
+    /// 便签所属分组 id（None 表示未分组）。
+    pub(crate) fn note_group(&self, note_id: &str) -> Option<String> {
+        self.store
+            .lock()
+            .ok()
+            .and_then(|store| store.get(note_id).ok())
+            .and_then(|note| note.group_id)
+    }
+
+    fn valid_ids_for_group(&self, group: Option<&str>) -> HashSet<String> {
+        self.store()
+            .map(|store| valid_ids_for(&store, group))
+            .unwrap_or_default()
+    }
+}
+
+/// 分组脑图在内存 map 与磁盘文件中的 key：空串表示未分组。
+pub(crate) fn board_key(group: Option<&str>) -> String {
+    group.unwrap_or_default().to_string()
+}
+
+/// 前端把「未分组」传成空串或 null，这里统一成 None。
+fn normalize_group_arg(group: Option<String>) -> Option<String> {
+    group.filter(|g| !g.is_empty())
+}
+
+/// 某分组内的便签 id 集合（group 为 None 表示未分组）。
+fn valid_ids_for(store: &NoteStore, group: Option<&str>) -> HashSet<String> {
+    store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|meta| meta.group_id.as_deref() == group)
+        .map(|meta| meta.id)
+        .collect()
+}
+
+/// 取某分组的脑图（内存没有则从磁盘加载并按该组便签清理）。调用方需持有 boards 锁。
+pub(crate) fn ensure_board(
+    map: &mut HashMap<String, board::Board>,
+    data_dir: &Path,
+    key: &str,
+    valid: &HashSet<String>,
+) -> board::Board {
+    if let Some(existing) = map.get(key) {
+        return existing.clone();
+    }
+    let loaded = board::sanitize_board(board::load_board_for(data_dir, key), valid);
+    map.insert(key.to_string(), loaded.clone());
+    loaded
+}
+
+/// 启动或切换数据目录时载入全部分组脑图；迷你树磁贴窗口不随启动恢复，清掉残留的钉选根。
+fn load_all_boards(data_dir: &Path, store: &NoteStore) -> HashMap<String, board::Board> {
+    let mut map = HashMap::new();
+    let metas = store.list().unwrap_or_default();
+    let mut keys: Vec<(String, Option<String>)> = vec![(String::new(), None)];
+    for group in groups::load_groups(data_dir) {
+        keys.push((group.id.clone(), Some(group.id)));
+    }
+    for (key, group) in keys {
+        let valid: HashSet<String> = metas
+            .iter()
+            .filter(|meta| meta.group_id == group)
+            .map(|meta| meta.id.clone())
+            .collect();
+        let mut board = board::sanitize_board(board::load_board_for(data_dir, &key), &valid);
+        board.tree_tile.root_id = None;
+        map.insert(key, board);
+    }
+    map
 }
 
 // ---------- 便签命令 ----------
@@ -60,10 +134,59 @@ fn notes_get(state: State<AppState>, id: String) -> Result<Note, AppError> {
 }
 
 #[tauri::command]
-fn notes_create(app: AppHandle, state: State<AppState>, source: Option<String>) -> Result<Note, AppError> {
-    let note = state.store()?.create()?;
+fn notes_create(
+    app: AppHandle,
+    state: State<AppState>,
+    source: Option<String>,
+    group_id: Option<String>,
+) -> Result<Note, AppError> {
+    let note = state.store()?.create_in_group(group_id.as_deref())?;
     emit_changed(&app, &note.id, "created", source.as_deref());
     Ok(note)
+}
+
+/// 把便签移动到另一分组（`group_id` 为 None 表示移出分组）：同步迁移脑图节点。
+#[tauri::command]
+fn notes_set_group(
+    app: AppHandle,
+    state: State<AppState>,
+    id: String,
+    group_id: Option<String>,
+    source: Option<String>,
+) -> Result<NoteMeta, AppError> {
+    let store = state.store()?;
+    let prev_group = store.get(&id).ok().and_then(|note| note.group_id);
+    let meta = store.set_note_group(&id, group_id.as_deref())?;
+    let old_key = board_key(prev_group.as_deref());
+    let new_key = board_key(group_id.as_deref());
+    if old_key != new_key {
+        let data_dir = state.current_data_dir()?;
+        let old_valid = valid_ids_for(&store, prev_group.as_deref());
+        let new_valid = valid_ids_for(&store, group_id.as_deref());
+        let mut map = state
+            .boards
+            .lock()
+            .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+        ensure_board(&mut map, &data_dir, &old_key, &old_valid);
+        if let Some(old_board) = map.get_mut(&old_key) {
+            if old_board.nodes.contains_key(&id) {
+                board::remove_note_from_board(old_board, &id);
+                let _ = board::save_board_for(&data_dir, &old_key, old_board);
+            }
+        }
+        ensure_board(&mut map, &data_dir, &new_key, &new_valid);
+        if let Some(new_board) = map.get_mut(&new_key) {
+            if !new_board.nodes.contains_key(&id) {
+                let (x, y) = board::default_position(&id);
+                new_board.ensure_node(&id, x, y);
+                let _ = board::save_board_for(&data_dir, &new_key, new_board);
+            }
+        }
+        drop(map);
+        let _ = app.emit("board-changed", "");
+    }
+    emit_changed(&app, &id, "saved", source.as_deref());
+    Ok(meta)
 }
 
 #[tauri::command]
@@ -92,17 +215,19 @@ fn notes_delete(app: AppHandle, state: State<AppState>, id: String, source: Opti
 fn remove_note_from_board_and_emit(app: &AppHandle, state: &State<AppState>, id: &str) -> Result<(), AppError> {
     let data_dir = state.current_data_dir()?;
     let changed = {
-        let mut guard = state
-            .board
+        let mut map = state
+            .boards
             .lock()
             .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
-        if guard.nodes.contains_key(id) {
-            board::remove_note_from_board(&mut guard, id);
-            board::save_board(&data_dir, &guard)?;
-            true
-        } else {
-            false
+        let mut changed = false;
+        for (key, board) in map.iter_mut() {
+            if board.nodes.contains_key(id) {
+                board::remove_note_from_board(board, id);
+                board::save_board_for(&data_dir, key, board)?;
+                changed = true;
+            }
         }
+        changed
     };
     if changed {
         let _ = app.emit("board-changed", "");
@@ -119,16 +244,27 @@ fn notes_merge(
     target_id: String,
     source: Option<String>,
 ) -> Result<NoteMeta, AppError> {
-    let meta = state.store()?.merge_notes(&source_id, &target_id)?;
+    let store = state.store()?;
+    let source_group = store.get(&source_id).ok().and_then(|note| note.group_id);
+    let target_group = store.get(&target_id).ok().and_then(|note| note.group_id);
+    let meta = store.merge_notes(&source_id, &target_id)?;
     desktop::close_tile_window(&app, &source_id);
     {
         let data_dir = state.current_data_dir()?;
-        let mut guard = state
-            .board
+        let key = board_key(source_group.as_deref());
+        let mut map = state
+            .boards
             .lock()
             .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
-        board::merge_nodes_in_board(&mut guard, &source_id, &target_id);
-        let _ = board::save_board(&data_dir, &guard);
+        if let Some(board) = map.get_mut(&key) {
+            if source_group == target_group {
+                board::merge_nodes_in_board(board, &source_id, &target_id);
+            } else {
+                // 跨分组合并不迁移节点：源组脑图里只移除被合并掉的节点
+                board::remove_note_from_board(board, &source_id);
+            }
+            let _ = board::save_board_for(&data_dir, &key, board);
+        }
     }
     let _ = app.emit("board-changed", "");
     emit_changed(&app, &source_id, "deleted", source.as_deref());
@@ -192,56 +328,143 @@ fn notes_import_image(state: State<AppState>, note_id: String, source_path: Stri
     state.store()?.import_image(&note_id, &PathBuf::from(source_path))
 }
 
-// ---------- 脑图 board 命令 ----------
+// ---------- 脑图 board 命令（按分组隔离：group 为 None 表示未分组） ----------
 
 #[tauri::command]
-fn board_get(state: State<AppState>) -> Result<board::Board, AppError> {
-    state
-        .board
+fn board_get(state: State<AppState>, group: Option<String>) -> Result<board::Board, AppError> {
+    let group = normalize_group_arg(group);
+    let key = board_key(group.as_deref());
+    let store = state.store()?;
+    let valid = valid_ids_for(&store, group.as_deref());
+    let data_dir = state.current_data_dir()?;
+    let mut map = state
+        .boards
         .lock()
-        .map(|guard| guard.clone())
-        .map_err(|_| AppError::new("state", "脑图状态锁失效"))
+        .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+    Ok(ensure_board(&mut map, &data_dir, &key, &valid))
 }
 
-/// 保存脑图拓扑。写入前用当前便签列表做一次 sanitize，避免悬空引用。
+/// 保存脑图拓扑。写入前用该分组的便签列表做一次 sanitize，避免悬空引用。
 #[tauri::command]
-fn board_save(app: AppHandle, state: State<AppState>, board: board::Board, source: Option<String>) -> Result<board::Board, AppError> {
+fn board_save(
+    app: AppHandle,
+    state: State<AppState>,
+    board: board::Board,
+    group: Option<String>,
+    source: Option<String>,
+) -> Result<board::Board, AppError> {
+    let group = normalize_group_arg(group);
+    let key = board_key(group.as_deref());
     let store = state.store()?;
-    let valid: std::collections::HashSet<String> = store
-        .list()?
-        .into_iter()
-        .map(|meta| meta.id)
-        .collect();
+    let valid = valid_ids_for(&store, group.as_deref());
     let cleaned = board::sanitize_board(board, &valid);
     let data_dir = state.current_data_dir()?;
-    board::save_board(&data_dir, &cleaned)?;
-    if let Ok(mut guard) = state.board.lock() {
-        *guard = cleaned.clone();
+    board::save_board_for(&data_dir, &key, &cleaned)?;
+    if let Ok(mut map) = state.boards.lock() {
+        map.insert(key, cleaned.clone());
     }
     let _ = app.emit("board-changed", source.unwrap_or_default());
     Ok(cleaned)
 }
 
-/// 从指定便签开始把 board.json 与便签现状对齐（清除悬空节点/连线、断开环）。
+/// 把某分组的脑图与该组便签现状对齐（清除悬空节点/连线、断开环）。
 #[tauri::command]
-fn board_sanitize(state: State<AppState>) -> Result<board::Board, AppError> {
+fn board_sanitize(state: State<AppState>, group: Option<String>) -> Result<board::Board, AppError> {
+    let group = normalize_group_arg(group);
+    let key = board_key(group.as_deref());
     let store = state.store()?;
-    let valid: std::collections::HashSet<String> = store
-        .list()?
-        .into_iter()
-        .map(|meta| meta.id)
-        .collect();
+    let valid = valid_ids_for(&store, group.as_deref());
     let data_dir = state.current_data_dir()?;
-    let mut guard = state
-        .board
+    let mut map = state
+        .boards
         .lock()
         .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
-    let cleaned = board::sanitize_board(guard.clone(), &valid);
-    if cleaned != *guard {
-        board::save_board(&data_dir, &cleaned)?;
-        *guard = cleaned.clone();
+    let current = ensure_board(&mut map, &data_dir, &key, &valid);
+    let cleaned = board::sanitize_board(current.clone(), &valid);
+    if cleaned != current {
+        board::save_board_for(&data_dir, &key, &cleaned)?;
+        map.insert(key, cleaned.clone());
     }
     Ok(cleaned)
+}
+
+// ---------- 分组命令 ----------
+
+#[tauri::command]
+fn groups_list(state: State<AppState>) -> Result<Vec<groups::Group>, AppError> {
+    Ok(groups::load_groups(&state.current_data_dir()?))
+}
+
+#[tauri::command]
+fn groups_create(app: AppHandle, state: State<AppState>, name: String) -> Result<groups::Group, AppError> {
+    let data_dir = state.current_data_dir()?;
+    let mut list = groups::load_groups(&data_dir);
+    let group = groups::new_group(&name)?;
+    if list.iter().any(|existing| existing.name == group.name) {
+        return Err(AppError::new("group", "已存在同名分组"));
+    }
+    list.push(group.clone());
+    groups::save_groups(&data_dir, &list)?;
+    let _ = app.emit("groups-changed", ());
+    Ok(group)
+}
+
+#[tauri::command]
+fn groups_rename(app: AppHandle, state: State<AppState>, id: String, name: String) -> Result<groups::Group, AppError> {
+    let data_dir = state.current_data_dir()?;
+    let mut list = groups::load_groups(&data_dir);
+    let name = groups::normalize_group_name(&name)?;
+    if list.iter().any(|existing| existing.id != id && existing.name == name) {
+        return Err(AppError::new("group", "已存在同名分组"));
+    }
+    let Some(group) = list.iter_mut().find(|group| group.id == id) else {
+        return Err(AppError::new("group", "分组不存在"));
+    };
+    group.name = name;
+    let updated = group.clone();
+    groups::save_groups(&data_dir, &list)?;
+    let _ = app.emit("groups-changed", ());
+    Ok(updated)
+}
+
+/// 删除分组：组内便签移到「未分组」，同时删除该分组脑图文件。
+#[tauri::command]
+fn groups_delete(app: AppHandle, state: State<AppState>, id: String) -> Result<(), AppError> {
+    let data_dir = state.current_data_dir()?;
+    let mut list = groups::load_groups(&data_dir);
+    let before = list.len();
+    list.retain(|group| group.id != id);
+    if list.len() == before {
+        return Ok(());
+    }
+    groups::save_groups(&data_dir, &list)?;
+    let store = state.store()?;
+    let moved_ids: Vec<String> = store
+        .list()?
+        .into_iter()
+        .filter(|meta| meta.group_id.as_deref() == Some(id.as_str()))
+        .map(|meta| meta.id)
+        .collect();
+    store.set_group_for_notes(&moved_ids, None)?;
+    let _ = board::remove_board_for(&data_dir, &id);
+    let root_was_here = {
+        let mut map = state
+            .boards
+            .lock()
+            .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+        map.remove(&id)
+            .and_then(|board| board.tree_tile.root_id)
+            .is_some()
+    };
+    if root_was_here {
+        desktop::close_tree_tile(&app);
+    }
+    let _ = app.emit("groups-changed", ());
+    let _ = app.emit("board-changed", "groups");
+    for note_id in &moved_ids {
+        emit_changed(&app, note_id, "saved", None);
+    }
+    Ok(())
 }
 
 // ---------- 设置命令 ----------
@@ -346,19 +569,21 @@ fn switch_data_dir(app: &AppHandle, state: &AppState, target: &Option<String>) -
             .map_err(|_| AppError::new("state", "存储状态锁失效"))?;
         *store = NoteStore::new(&next_dir);
     }
-    // 切目录后重新载入该目录下的 board.json，并用新目录的便签列表对齐一次
-    let reloaded = board::load_board(&next_dir);
-    let valid_ids: std::collections::HashSet<String> = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|store| store.list().ok())
-        .map(|list| list.into_iter().map(|m| m.id).collect())
-        .unwrap_or_default();
-    let reloaded = board::sanitize_board(reloaded, &valid_ids);
-    if let Ok(mut guard) = state.board.lock() {
+    // 切目录后重新载入该目录下的分组脑图（未分组 + 各组），并用新目录的便签列表对齐
+    if app.get_webview_window("tile-tree").is_some() {
+        desktop::close_tree_tile(app);
+    }
+    let reloaded = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| AppError::new("state", "存储状态锁失效"))?;
+        load_all_boards(&next_dir, &store)
+    };
+    if let Ok(mut guard) = state.boards.lock() {
         *guard = reloaded;
     }
+    let _ = app.emit("groups-changed", ());
     {
         let mut dir = state
             .data_dir
@@ -372,9 +597,16 @@ fn switch_data_dir(app: &AppHandle, state: &AppState, target: &Option<String>) -
 
 // ---------- 窗口命令 ----------
 
+// 在 Windows 上同步命令里创建 WebView2 窗口会阻塞主线程导致卡死，窗口创建/打开类命令一律 async。
 #[tauri::command]
-fn open_tile_window(app: AppHandle, note_id: String) -> Result<(), AppError> {
+async fn open_tile_window(app: AppHandle, note_id: String) -> Result<(), AppError> {
     desktop::open_tile_window(&app, &note_id)
+}
+
+/// 从主窗口/脑图把便签拖出到桌面时调用：在鼠标所在屏幕位置创建磁贴窗口（x/y 为物理像素）。
+#[tauri::command]
+async fn open_tile_window_at(app: AppHandle, note_id: String, x: f64, y: f64) -> Result<(), AppError> {
+    desktop::open_tile_window_at(&app, &note_id, x, y)
 }
 
 #[tauri::command]
@@ -386,7 +618,7 @@ fn hide_quick_window(app: AppHandle) -> Result<(), AppError> {
 // ---------- 桌面迷你树磁贴命令 ----------
 
 #[tauri::command]
-fn open_tree_tile(app: AppHandle, root_id: String) -> Result<(), AppError> {
+async fn open_tree_tile(app: AppHandle, root_id: String) -> Result<(), AppError> {
     desktop::open_tree_tile(&app, &root_id)
 }
 
@@ -396,11 +628,18 @@ fn close_tree_tile(app: AppHandle) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 迷你树磁贴里双击节点：显示主窗口并通知它切到脑图、聚焦该便签。
+/// 迷你树磁贴里双击节点：显示主窗口并通知它切到该便签所在分组的脑图、聚焦该便签。
 #[tauri::command]
-fn focus_note_in_board(app: AppHandle, note_id: String) -> Result<(), AppError> {
+fn focus_note_in_board(app: AppHandle, state: State<AppState>, note_id: String) -> Result<(), AppError> {
     desktop::show_main_window(&app);
-    let _ = app.emit("tree-tile-focus-note", note_id);
+    let group = state.note_group(&note_id);
+    #[derive(Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FocusPayload {
+        note_id: String,
+        group: Option<String>,
+    }
+    let _ = app.emit("tree-tile-focus-note", FocusPayload { note_id, group });
     Ok(())
 }
 
@@ -408,16 +647,51 @@ fn focus_note_in_board(app: AppHandle, note_id: String) -> Result<(), AppError> 
 #[tauri::command]
 fn board_set_collapsed(app: AppHandle, state: State<AppState>, note_id: String, collapsed: bool, source: Option<String>) -> Result<(), AppError> {
     let data_dir = state.current_data_dir()?;
-    let mut guard = state
-        .board
+    let mut map = state
+        .boards
         .lock()
         .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
-    if let Some(node) = guard.nodes.get_mut(&note_id) {
-        node.collapsed = collapsed;
-        board::save_board(&data_dir, &guard)?;
+    let mut changed_key: Option<String> = None;
+    for (key, board) in map.iter_mut() {
+        if let Some(node) = board.nodes.get_mut(&note_id) {
+            node.collapsed = collapsed;
+            board::save_board_for(&data_dir, key, board)?;
+            changed_key = Some(key.clone());
+            break;
+        }
+    }
+    drop(map);
+    if changed_key.is_some() {
         let _ = app.emit("board-changed", source.unwrap_or_default());
     }
     Ok(())
+}
+
+/// 迷你树磁贴当前展示的分组与脑图（没有钉选根时返回 None）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeTileState {
+    group: Option<String>,
+    board: board::Board,
+}
+
+#[tauri::command]
+fn tree_tile_get(state: State<AppState>) -> Result<Option<TreeTileState>, AppError> {
+    let map = state
+        .boards
+        .lock()
+        .map_err(|_| AppError::new("state", "脑图状态锁失效"))?;
+    let mut best: Option<TreeTileState> = None;
+    for (key, board) in map.iter() {
+        if board.tree_tile.root_id.is_some() {
+            best = Some(TreeTileState {
+                group: if key.is_empty() { None } else { Some(key.clone()) },
+                board: board.clone(),
+            });
+            break;
+        }
+    }
+    Ok(best)
 }
 
 #[tauri::command]
@@ -482,13 +756,8 @@ pub fn run() {
             }
 
             let store_for_board = NoteStore::new(&data_dir);
-            let initial_board = board::load_board(&data_dir);
-            // 启动时对齐一次：清理文件里可能残留的悬空引用（不写盘，除非后续保存）
-            let valid_ids: std::collections::HashSet<String> = store_for_board
-                .list()
-                .map(|list| list.into_iter().map(|m| m.id).collect())
-                .unwrap_or_default();
-            let initial_board = board::sanitize_board(initial_board, &valid_ids);
+            // 启动时对齐一次全部分组脑图：清理文件里可能残留的悬空引用（不写盘，除非后续保存）
+            let initial_boards = load_all_boards(&data_dir, &store_for_board);
 
             app.manage(AppState {
                 default_data_dir,
@@ -496,7 +765,7 @@ pub fn run() {
                 store: Mutex::new(store_for_board),
                 settings: Mutex::new(loaded_settings),
                 tile_save_last: Mutex::new(HashMap::new()),
-                board: Mutex::new(initial_board),
+                boards: Mutex::new(initial_boards),
             });
 
             desktop::setup(app)?;
@@ -512,9 +781,15 @@ pub fn run() {
             notes_save,
             notes_delete,
             notes_merge,
+            notes_set_group,
+            groups_list,
+            groups_create,
+            groups_rename,
+            groups_delete,
             board_get,
             board_save,
             board_sanitize,
+            tree_tile_get,
             notes_data_dir,
             data_dir_default,
             notes_search,
@@ -525,6 +800,7 @@ pub fn run() {
             settings_get,
             settings_set,
             open_tile_window,
+            open_tile_window_at,
             hide_quick_window,
             open_tree_tile,
             close_tree_tile,

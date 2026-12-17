@@ -21,15 +21,23 @@ export interface BoardStateApi {
 }
 
 /**
- * 脑图状态：加载 board、与便签列表对齐、防抖保存、订阅后端 board-changed。
- * 拓扑写入统一走 `commit`，保证 boardRef 与 React 状态同步。
+ * 脑图状态：加载指定分组的 board（group 为 null 表示未分组）、与组内便签列表对齐、
+ * 防抖保存、订阅后端 board-changed。调用方用 `key={group}` 让切换分组时整块重挂载，
+ * 本 hook 在这一个分组的生命周期内固定使用同一个 group。
  */
-export function useBoardState(notes: NoteMeta[], notesReady: boolean, onError: (message: string) => void): BoardStateApi {
+export function useBoardState(
+  notes: NoteMeta[],
+  notesReady: boolean,
+  group: string | null,
+  onError: (message: string) => void,
+): BoardStateApi {
   const [board, setBoard] = useState<Board | null>(null);
   const [loaded, setLoaded] = useState(false);
   const boardRef = useRef<Board | null>(null);
   const notesRef = useRef(notes);
   notesRef.current = notes;
+  const groupRef = useRef(group);
+  groupRef.current = group;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
   const saveTimerRef = useRef<number | null>(null);
@@ -55,7 +63,7 @@ export function useBoardState(notes: NoteMeta[], notesReady: boolean, onError: (
     }
     dirtyRef.current = false;
     const snapshot = current;
-    const task = boardSave(snapshot, BOARD_SOURCE)
+    const task = boardSave(snapshot, BOARD_SOURCE, groupRef.current)
       .then((cleaned) => {
         // 后端 sanitize 后的结果若与本地不同（例如刚删除了便签），同步回来
         if (boardRef.current === snapshot) {
@@ -99,7 +107,7 @@ export function useBoardState(notes: NoteMeta[], notesReady: boolean, onError: (
 
   const reload = useCallback(async () => {
     try {
-      const fresh = await boardGet();
+      const fresh = await boardGet(groupRef.current);
       const synced = notesReadyRef.current
         ? syncBoardWithNotes(fresh, notesRef.current.map((n) => n.id))
         : { board: fresh, changed: false };
@@ -117,9 +125,10 @@ export function useBoardState(notes: NoteMeta[], notesReady: boolean, onError: (
   // 首次加载 + 订阅后端广播（桌面磁贴钉选、迷你树折叠、删除便签等）
   useEffect(() => {
     let cancelled = false;
+    const currentGroup = group;
     void (async () => {
       try {
-        const raw = await boardGet();
+        const raw = await boardGet(currentGroup);
         if (cancelled) return;
         const synced = notesReadyRef.current
           ? syncBoardWithNotes(raw, notesRef.current.map((n) => n.id))
@@ -154,13 +163,13 @@ export function useBoardState(notes: NoteMeta[], notesReady: boolean, onError: (
       unlisten?.();
       cancelTimer();
       if (dirtyRef.current && boardRef.current) {
-        void boardSave(boardRef.current, BOARD_SOURCE).catch(() => {});
+        void boardSave(boardRef.current, BOARD_SOURCE, currentGroup).catch(() => {});
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 便签列表就绪/变化（新建/删除/外部更新）时对齐节点；列表未就绪时不做任何删除推断
+  // 组内便签列表就绪/变化（新建/删除/外部更新）时对齐节点；列表未就绪时不做任何删除推断
   useEffect(() => {
     if (!loadedRef.current || !notesReady) return;
     const prev = boardRef.current;

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /** 全屏遮罩下的确认框。 */
 export function ConfirmDialog(props: {
@@ -81,6 +81,70 @@ export function MoreMenu(props: { x: number; y: number; onExport: () => void; on
       >
         删除便签
       </button>
+    </div>
+  );
+}
+
+/** 文本输入弹窗（新建/重命名分组）。Enter 确认、Esc 取消。 */
+export function PromptDialog(props: {
+  title: string;
+  label?: string;
+  initialValue?: string;
+  placeholder?: string;
+  confirmText?: string;
+  onConfirm: (value: string) => void;
+  onCancel: () => void;
+}) {
+  const { onConfirm, onCancel } = props;
+  const [value, setValue] = useState(props.initialValue ?? "");
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, []);
+  const submit = () => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    onConfirm(trimmed);
+  };
+  return (
+    <div className="modal-overlay" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
+      <div className="modal-card" style={{ maxWidth: 360 }} role="dialog">
+        <div className="modal-header">
+          <h2>{props.title}</h2>
+        </div>
+        <div className="modal-body">
+          {props.label && <div className="settings-label">{props.label}</div>}
+          <input
+            ref={inputRef}
+            className="text-input"
+            value={value}
+            maxLength={40}
+            placeholder={props.placeholder ?? "输入名称"}
+            spellCheck={false}
+            onChange={(e) => setValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                submit();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                onCancel();
+              }
+            }}
+          />
+        </div>
+        <div className="modal-footer">
+          <button className="btn" onClick={onCancel}>
+            取消
+          </button>
+          <button className="btn primary" disabled={!value.trim()} onClick={submit}>
+            {props.confirmText ?? "确定"}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

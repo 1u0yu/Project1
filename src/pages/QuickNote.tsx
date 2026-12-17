@@ -243,7 +243,7 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
         </span>
         <span className="quick-header-spacer" />
         <button
-          className={`quick-tool-btn${mode === "preview" ? " active" : ""}`}
+          className="quick-tool-btn"
           title={mode === "edit" ? "预览排版" : "返回编辑"}
           aria-label={mode === "edit" ? "预览排版" : "返回编辑"}
           onClick={toggleMode}

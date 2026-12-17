@@ -79,6 +79,9 @@ pub struct NoteMeta {
     pub updated_at: i64,
     pub preview: String,
     pub word_count: usize,
+    /// 所属分组 id；None / 缺省表示未分组（旧数据向后兼容）
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 /// 完整便签。
@@ -93,6 +96,9 @@ pub struct Note {
     pub created_at: i64,
     /// 毫秒时间戳
     pub updated_at: i64,
+    /// 所属分组 id（见 groups.rs）；旧便签文件没有此字段时按未分组处理
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 impl Note {
@@ -106,6 +112,7 @@ impl Note {
             pinned: false,
             created_at: now,
             updated_at: now,
+            group_id: None,
         }
     }
 
@@ -119,6 +126,7 @@ impl Note {
             updated_at: self.updated_at,
             preview: make_preview(&self.content),
             word_count: count_words(&self.content),
+            group_id: self.group_id.clone(),
         }
     }
 }
@@ -368,10 +376,39 @@ impl NoteStore {
     }
 
     pub fn create(&self) -> Result<Note, AppError> {
+        self.create_in_group(None)
+    }
+
+    /// 在指定分组下新建空白便签；`group_id` 为 None 表示未分组。
+    pub fn create_in_group(&self, group_id: Option<&str>) -> Result<Note, AppError> {
         fs::create_dir_all(self.notes_dir())?;
-        let note = Note::new();
+        let mut note = Note::new();
+        note.group_id = group_id.map(str::to_string);
         write_note_file(&self.note_path(&note.id), &note)?;
         Ok(note)
+    }
+
+    /// 修改单条便签的所属分组；`group_id` 为 None 表示移出分组（未分组）。
+    pub fn set_note_group(&self, id: &str, group_id: Option<&str>) -> Result<NoteMeta, AppError> {
+        let mut note = self.get(id)?;
+        note.group_id = group_id.map(str::to_string);
+        write_note_file(&self.note_path(id), &note)?;
+        Ok(note.meta())
+    }
+
+    /// 把一组便签改挂到指定分组（None 表示移出分组）。删除分组时调用。
+    pub fn set_group_for_notes(&self, ids: &[String], group_id: Option<&str>) -> Result<(), AppError> {
+        for id in ids {
+            let Ok(mut note) = self.get(id) else {
+                continue;
+            };
+            if note.group_id.as_deref() == group_id {
+                continue;
+            }
+            note.group_id = group_id.map(str::to_string);
+            write_note_file(&self.note_path(id), &note)?;
+        }
+        Ok(())
     }
 
     pub fn save(&self, id: &str, patch: NotePatch) -> Result<NoteMeta, AppError> {
@@ -388,6 +425,7 @@ impl NoteStore {
         if let Some(pinned) = patch.pinned {
             note.pinned = pinned;
         }
+
         note.updated_at = now_ms();
         write_note_file(&self.note_path(id), &note)?;
         Ok(note.meta())
@@ -993,6 +1031,23 @@ mod tests {
         assert_eq!(store.search("灵感").unwrap(), vec![c.id.clone()]);
         assert!(store.search("   ").unwrap().is_empty());
         assert!(store.search("不存在的词").unwrap().is_empty());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn create_in_group_and_move_between_groups() {
+        let (store, dir) = temp_store("groups");
+        let g1 = store.create_in_group(Some("g1")).unwrap();
+        let g2 = store.create().unwrap();
+        assert_eq!(g1.group_id.as_deref(), Some("g1"));
+        assert_eq!(g2.group_id, None);
+        assert_eq!(store.list().unwrap().iter().filter(|m| m.group_id.as_deref() == Some("g1")).count(), 1);
+        // 移动 g1 → 未分组
+        let moved = store.set_note_group(&g1.id, None).unwrap();
+        assert_eq!(moved.group_id, None);
+        // 批量迁移
+        store.set_group_for_notes(&[g2.id.clone()], Some("g1")).unwrap();
+        assert_eq!(store.get(&g2.id).unwrap().group_id.as_deref(), Some("g1"));
         fs::remove_dir_all(dir).ok();
     }
 

@@ -9,6 +9,14 @@ export interface NoteMeta {
   updatedAt: number;
   preview: string;
   wordCount: number;
+  /** 所属分组 id；null/undefined 表示未分组 */
+  groupId?: string | null;
+}
+
+export interface Group {
+  id: string;
+  name: string;
+  createdAt: number;
 }
 
 export interface Note {
@@ -19,6 +27,7 @@ export interface Note {
   pinned: boolean;
   createdAt: number;
   updatedAt: number;
+  groupId?: string | null;
 }
 
 export interface NotePatch {

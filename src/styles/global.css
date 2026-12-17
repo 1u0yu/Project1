@@ -670,6 +670,30 @@ button:focus-visible {
   flex-direction: column;
   position: relative;
   padding: 0 24px;
+  overflow: hidden;
+}
+/* CodeMirror 编辑器宿主：必须在 flex 列里被约束高度，.cm-scroller 才会出现滚动条 */
+.content-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+.cm-editor-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.cm-editor-host > .cm-editor {
+  flex: 1;
+  min-height: 0;
+}
+.cm-editor-host .cm-scroller {
+  overflow: auto;
 }
 .content-textarea {
   flex: 1;
@@ -942,6 +966,10 @@ button:focus-visible {
   display: flex;
   flex-direction: column;
   padding: 8px 10px 6px;
+}
+.quick-body .cm-editor-host {
+  flex: 1;
+  min-height: 0;
 }
 .quick-body .cm-editor-host .cm-scroller {
   padding: 8px 10px;
@@ -1282,4 +1310,115 @@ button:focus-visible {
 .link-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* ============ 分组（侧栏 + 编辑区 + 右键菜单） ============ */
+.sidebar-section-title {
+  margin-top: 12px;
+}
+.group-item .group-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.new-group-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin: 2px 4px 0;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  color: var(--text-muted);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.new-group-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.group-select {
+  height: 24px;
+  max-width: 120px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+}
+.group-select:focus {
+  border-color: var(--accent);
+}
+.menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 拖出窗口生成桌面磁贴：拖动中卡片淡显，窗口边缘提示 */
+.note-card.dragging-out {
+  opacity: 0.55;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.board-canvas.drag-outside {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+}
+.board-canvas.drag-outside::after {
+  content: "松手 → 在桌面生成磁贴";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 60;
+  box-shadow: var(--shadow);
+}
+
+/* 编辑器内嵌图片（Typora 式：图片 + 下方原始路径） */
+.cm-image-embed {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 100%;
+  margin: 4px 0;
+  vertical-align: top;
+  cursor: pointer;
+}
+.cm-image-embed img {
+  max-width: min(100%, 520px);
+  max-height: 380px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  display: block;
+  object-fit: contain;
+  background: var(--bg-sidebar);
+}
+.cm-image-embed-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  word-break: break-all;
+}
+.cm-image-embed.is-broken img {
+  display: none;
+}
+.cm-image-embed.is-broken::before {
+  content: "图片无法加载";
+  font-size: 12px;
+  color: var(--danger);
 }

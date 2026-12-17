@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -6,6 +6,7 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { resolveImageSrc } from "./imageSrc";
+import { preserveSoftLineBreaks } from "../notes/noteUtils";
 
 /**
  * 允许常见 Markdown 扩展（表格、删除线、任务列表、图片 title 等），
@@ -34,6 +35,8 @@ interface MarkdownPreviewProps {
 
 export default function MarkdownPreview({ content, dataDir, className }: MarkdownPreviewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  // 便签按行随手记录：段内单换行在 Markdown 里会被折叠成空格，渲染前补成硬换行以保留原本的行
+  const rendered = useMemo(() => preserveSoftLineBreaks(content || ""), [content]);
 
   // 外部链接交给系统浏览器/默认程序打开，禁止 webview 内部导航
   useEffect(() => {
@@ -74,7 +77,7 @@ export default function MarkdownPreview({ content, dataDir, className }: Markdow
         rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
         components={components}
       >
-        {content || ""}
+        {rendered}
       </ReactMarkdown>
     </div>
   );

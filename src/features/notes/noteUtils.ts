@@ -124,3 +124,48 @@ export function imageExtFromMime(mime: string): string | null {
 }
 
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+/**
+ * 预览渲染前把「段内单换行」转成 Markdown 硬换行（行尾两个空格）。
+ * 便签是按行随手写的（回车即新行），而标准 Markdown 会把段内单换行折叠成空格，
+ * 导致预览/磁贴里所有句子挤成一整段。空行、围栏代码块、表格、标题、分隔线保持原样。
+ */
+export function preserveSoftLineBreaks(content: string): string {
+  if (!content.includes("\n")) return content;
+  const lines = content.split("\n");
+  const out: string[] = [];
+  let inFence = false;
+  let fenceMarker = "";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+    const fence = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fence) {
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = fence[1][0];
+      } else if (fence[1][0] === fenceMarker) {
+        inFence = false;
+      }
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const next = lines[i + 1];
+    const currentIsBlock = /^\s*#/.test(line) || /^\s*\|/.test(line) || /^\s*([-*_]\s*){3,}$/.test(line.trim());
+    const nextStartsBlock =
+      /^\s*([-*+]|\d+[.)])\s/.test(next ?? "") ||
+      /^\s*[#>|]/.test(next ?? "") ||
+      /^\s*(`{3,}|~{3,})/.test(next ?? "") ||
+      /^\s*([-*_]\s*){3,}$/.test((next ?? "").trim());
+    if (next === undefined || currentIsBlock || !line.trim() || !next.trim() || nextStartsBlock) {
+      out.push(line);
+      continue;
+    }
+    out.push(`${line.replace(/\s+$/, "")}  `);
+  }
+  return out.join("\n");
+}

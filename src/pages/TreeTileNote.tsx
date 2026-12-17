@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { IconChevron, IconClose, IconPinned } from "../components/Icons";
-import { boardGet, boardSetCollapsed, focusNoteInBoard, subscribeBoardChanged } from "../features/board/api";
+import { boardSetCollapsed, focusNoteInBoard, subscribeBoardChanged, treeTileGet } from "../features/board/api";
 import { cardColor, childrenOf, computeVisibleIds, descendants } from "../features/board/layout";
 import type { Board } from "../features/board/types";
 import { errorMessage, listNotes } from "../features/notes/api";
@@ -109,13 +109,21 @@ export function TreeTileNote(_props: { dataDir?: string }) {
 
   const load = useCallback(async () => {
     try {
-      const [freshBoard, list] = await Promise.all([boardGet(), listNotes()]);
+      // 迷你树可能属于任意分组：后端直接返回「当前钉选了根节点的那个分组的脑图」
+      const [state, list] = await Promise.all([treeTileGet(), listNotes()]);
       const map: Record<string, NoteMeta> = {};
       for (const meta of list) map[meta.id] = meta;
-      setBoard(freshBoard);
       setNotes(map);
-      setRootId(freshBoard.treeTile.rootId);
-      setMissingRoot(!freshBoard.treeTile.rootId || !freshBoard.nodes[freshBoard.treeTile.rootId]);
+      if (!state) {
+        setBoard(null);
+        setRootId(null);
+        setMissingRoot(true);
+        return;
+      }
+      setBoard(state.board);
+      const nextRoot = state.board.treeTile.rootId;
+      setRootId(nextRoot);
+      setMissingRoot(!nextRoot || !state.board.nodes[nextRoot]);
     } catch (err) {
       void errorMessage(err);
     }
@@ -133,7 +141,7 @@ export function TreeTileNote(_props: { dataDir?: string }) {
           if (source === TILE_SOURCE) return;
           void load();
         });
-        const offRoot = await listen<string>("tree-tile-root-changed", () => void load());
+        const offRoot = await listen("tree-tile-root-changed", () => void load());
         const offNotes = await listen("notes-changed", () => void load());
         if (cancelled) {
           offBoard();

@@ -8,6 +8,7 @@ import {
   imageExtFromMime,
   insertAtCursor,
   normalizeTag,
+  preserveSoftLineBreaks,
 } from "../../src/features/notes/noteUtils";
 import type { NoteMeta } from "../../src/types";
 
@@ -138,5 +139,24 @@ describe("imageExtFromMime", () => {
     expect(imageExtFromMime("IMAGE/JPEG")).toBe("jpg");
     expect(imageExtFromMime("image/webp")).toBe("webp");
     expect(imageExtFromMime("text/plain")).toBeNull();
+  });
+});
+
+describe("preserveSoftLineBreaks", () => {
+  it("turns single line breaks inside a paragraph into hard breaks", () => {
+    const input = "第一行\n第二行\n\n新段落 A\n新段落 B";
+    expect(preserveSoftLineBreaks(input)).toBe("第一行  \n第二行\n\n新段落 A  \n新段落 B");
+  });
+  it("leaves fenced code blocks untouched", () => {
+    const input = "```\nline1\nline2\n```\nafter1\nafter2";
+    expect(preserveSoftLineBreaks(input)).toBe("```\nline1\nline2\n```\nafter1  \nafter2");
+  });
+  it("does not append breaks before list items, headings or blank lines", () => {
+    const input = "标题\n- 一\n- 二\n正文\n# 小标题\n结尾";
+    expect(preserveSoftLineBreaks(input)).toBe("标题\n- 一\n- 二  \n正文\n# 小标题\n结尾");
+  });
+  it("keeps underline-style paragraphs with hard breaks intact", () => {
+    const input = "先忘掉电阻：\n芯片往外发数字信号，\n就像往水管里推水波。";
+    expect(preserveSoftLineBreaks(input)).toBe("先忘掉电阻：  \n芯片往外发数字信号，  \n就像往水管里推水波。");
   });
 });

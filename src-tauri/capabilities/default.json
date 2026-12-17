@@ -15,6 +15,7 @@
     "core:window:allow-is-maximized",
     "core:window:allow-set-focus",
     "core:window:allow-start-dragging",
+    "core:window:allow-cursor-position",
     "core:window:allow-set-always-on-top",
     "dialog:allow-open",
     "dialog:allow-save",

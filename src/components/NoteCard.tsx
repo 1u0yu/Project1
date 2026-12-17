@@ -6,15 +6,27 @@ import { IconPinned } from "./Icons";
 interface NoteCardProps {
   note: NoteMeta;
   active: boolean;
+  /** 正在被拖出窗口（准备生成桌面磁贴） */
+  draggingOut?: boolean;
   onSelect: (id: string) => void;
+  /** 按住卡片拖出应用窗口 → 松手在桌面生成磁贴 */
+  onDragOutStart?: (event: React.PointerEvent<HTMLDivElement>, id: string) => void;
+  onContextMenu?: (event: React.MouseEvent<HTMLDivElement>, id: string) => void;
 }
 
-export const NoteCard = memo(function NoteCard({ note, active, onSelect }: NoteCardProps) {
+export const NoteCard = memo(function NoteCard({ note, active, draggingOut, onSelect, onDragOutStart, onContextMenu }: NoteCardProps) {
   return (
     <div
-      className={`note-card${active ? " active" : ""}`}
+      className={`note-card${active ? " active" : ""}${draggingOut ? " dragging-out" : ""}`}
       role="button"
       tabIndex={0}
+      title="按住拖出窗口可变成桌面磁贴"
+      onPointerDown={(event) => onDragOutStart?.(event, note.id)}
+      onContextMenu={(event) => {
+        if (!onContextMenu) return;
+        event.preventDefault();
+        onContextMenu(event, note.id);
+      }}
       onClick={() => onSelect(note.id)}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {

@@ -4,7 +4,7 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { useToast } from "../components/Toast";
 import { Titlebar } from "../components/Titlebar";
 import { NoteCard } from "../components/NoteCard";
-import { ConfirmDialog, MoreMenu } from "../components/Dialog";
+import { ConfirmDialog, MoreMenu, PromptDialog } from "../components/Dialog";
 import { SettingsPanel } from "../components/SettingsPanel";
 import { MarkdownPreviewLazy } from "../features/markdown/MarkdownPreviewLazy";
 import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/MarkdownEditorLazy";
@@ -23,7 +23,10 @@ import {
   openTileWindow,
   saveNote,
   searchNotes,
+  setNoteGroup,
 } from "../features/notes/api";
+import { useDragToDesktop } from "../features/notes/useDragToDesktop";
+import { createGroup, deleteGroup, listGroups, renameGroup, subscribeGroupsChanged } from "../features/groups/api";
 import { collectTags, displayTitle, filterNotes, normalizeTag } from "../features/notes/noteUtils";
 import { exportFileName, upsertMeta } from "../features/notes/merge";
 import {
@@ -32,6 +35,7 @@ import {
   IconClose,
   IconEdit,
   IconEye,
+  IconFolder,
   IconImage,
   IconLeaf,
   IconMore,
@@ -43,7 +47,7 @@ import {
   IconTile,
   IconUpload,
 } from "../components/Icons";
-import type { NavMode, Note, NoteMeta, Settings, ViewMode } from "../types";
+import type { Group, NavMode, Note, NoteMeta, Settings, ViewMode } from "../types";
 
 const MAIN_SOURCE = "main";
 const SAVE_DELAY = 600;
@@ -81,8 +85,20 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   // 主窗口双态：便签（列表 + 编辑）｜脑图（按需懒加载）
   const [surface, setSurface] = useState<"notes" | "board">("notes");
   const [boardFocusId, setBoardFocusId] = useState<string | null>(null);
+  // ---- 分组：不同分组拥有独立的便签列表与独立脑图（null = 未分组） ----
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [activeGroup, setActiveGroup] = useState<string | null>(null);
+  const activeGroupRef = useRef<string | null>(null);
+  activeGroupRef.current = activeGroup;
+  const [groupDialog, setGroupDialog] = useState<"create" | "rename" | null>(null);
+  const [groupMenu, setGroupMenu] = useState<{ group: Group; x: number; y: number } | null>(null);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<Group | null>(null);
+  const [dragOutId, setDragOutId] = useState<string | null>(null);
+  const [noteMenu, setNoteMenu] = useState<{ noteId: string; x: number; y: number; showMove: boolean } | null>(null);
 
   const editorRef = useRef<MarkdownEditorHandle>(null);
+  const notesRef = useRef<NoteMeta[]>([]);
+  notesRef.current = notes;
   const searchTimerRef = useRef<number | null>(null);
   const toastRef = useRef(toast);
   toastRef.current = toast;
@@ -102,6 +118,34 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   useEffect(() => {
     void reloadList().finally(() => setLoaded(true));
   }, [reloadList]);
+
+  const reloadGroups = useCallback(async () => {
+    try {
+      const list = await listGroups();
+      setGroups(list);
+      // 当前所在分组被删除时回到「未分组」
+      const current = activeGroupRef.current;
+      if (current && !list.some((group) => group.id === current)) setActiveGroup(null);
+    } catch (err) {
+      toastRef.current.error(errorMessage(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void reloadGroups();
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void subscribeGroupsChanged(() => void reloadGroups())
+      .then((off) => {
+        if (cancelled) off();
+        else unlisten = off;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [reloadGroups]);
 
   // 订阅其他窗口/后端的变更事件
   useEffect(() => {
@@ -217,6 +261,16 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const selectNote = useCallback(
     async (id: string) => {
       if (draftRef.current?.id === id) return;
+      const meta = notesRef.current.find((note) => note.id === id);
+      // 其他分组的便签：先切到它所在分组
+      if (meta && (meta.groupId ?? null) !== activeGroupRef.current) {
+        setActiveGroup(meta.groupId ?? null);
+        activeGroupRef.current = meta.groupId ?? null;
+        setActiveTag(null);
+        setSearchText("");
+        setSearchIds(null);
+        setNav("all");
+      }
       await flushSave();
       try {
         const loadedNote = await getNote(id);
@@ -232,6 +286,29 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       }
     },
     [flushSave, reloadList],
+  );
+
+  // 切换分组：先落盘，再清空当前草稿并选中该组第一条
+  const switchGroup = useCallback(
+    async (groupId: string | null) => {
+      if (activeGroupRef.current === groupId) return;
+      await flushSave();
+      cancelPendingSave();
+      dirtyRef.current = false;
+      setDraft(null);
+      setActiveId(null);
+      setActiveTag(null);
+      setSearchText("");
+      setSearchIds(null);
+      setNav("all");
+      setActiveGroup(groupId);
+      activeGroupRef.current = groupId;
+      requestAnimationFrame(() => {
+        const first = notesRef.current.find((note) => (note.groupId ?? null) === groupId);
+        if (first) void selectNote(first.id);
+      });
+    },
+    [flushSave, cancelPendingSave, selectNote],
   );
 
   // 数据目录被切换（设置里更改存储位置）：重新加载列表并刷新当前草稿
@@ -276,9 +353,17 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
     let cancelled = false;
     void (async () => {
       try {
-        const off = await listen<string>("tree-tile-focus-note", (event) => {
+        const off = await listen<{ noteId: string; group: string | null }>("tree-tile-focus-note", (event) => {
+          const target = event.payload;
+          // 便签所在分组可能不是当前分组：先切过去
+          if ((target.group ?? null) !== activeGroupRef.current) {
+            activeGroupRef.current = target.group ?? null;
+            setActiveGroup(target.group ?? null);
+            setDraft(null);
+            setActiveId(null);
+          }
           setSurface("board");
-          setBoardFocusId(event.payload);
+          setBoardFocusId(target.noteId);
         });
         if (cancelled) off();
         else unlisten = off;
@@ -307,7 +392,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const handleCreate = useCallback(async () => {
     try {
       await flushSave();
-      const created = await createNote(MAIN_SOURCE);
+      const created = await createNote(MAIN_SOURCE, activeGroupRef.current);
       dirtyRef.current = false;
       setDraft(created);
       setActiveId(created.id);
@@ -436,6 +521,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       try {
         await flushSave();
         const note = await importMarkdown(path, MAIN_SOURCE);
+        if (activeGroupRef.current) await setNoteGroup(note.id, activeGroupRef.current, MAIN_SOURCE);
         await reloadList();
         dirtyRef.current = false;
         setDraft(note);
@@ -511,13 +597,92 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   };
 
   // ---------------- 派生数据 ----------------
-  const tags = useMemo(() => collectTags(notes), [notes]);
-  const visibleNotes = useMemo(
-    () => filterNotes(notes, nav, activeTag, searchIds),
-    [notes, nav, activeTag, searchIds],
+  const groupNotes = useMemo(
+    () => notes.filter((note) => (note.groupId ?? null) === activeGroup),
+    [notes, activeGroup],
   );
-  const allCount = notes.length;
-  const pinnedCount = useMemo(() => notes.filter((n) => n.pinned).length, [notes]);
+  const tags = useMemo(() => collectTags(groupNotes), [groupNotes]);
+  const visibleNotes = useMemo(
+    () => filterNotes(groupNotes, nav, activeTag, searchIds),
+    [groupNotes, nav, activeTag, searchIds],
+  );
+  const allCount = groupNotes.length;
+  const pinnedCount = useMemo(() => groupNotes.filter((n) => n.pinned).length, [groupNotes]);
+  const groupCount = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const note of notes) {
+      const key = note.groupId ?? "";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [notes]);
+
+  // 拖出主窗口列表 → 在桌面生成磁贴
+  const dragToDesktop = useDragToDesktop({
+    onDragState: setDragOutId,
+    onToast: (message) => toastRef.current.show(message),
+    onError: (message) => toastRef.current.error(message),
+  });
+
+  const handleCreateGroup = async (name: string) => {
+    try {
+      const group = await createGroup(name);
+      setGroupDialog(null);
+      await reloadGroups();
+      await switchGroup(group.id);
+      toast.show(`已新建分组「${group.name}」`);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+
+  const handleRenameGroup = async (name: string) => {
+    const target = groupMenu?.group;
+    setGroupDialog(null);
+    if (!target) return;
+    try {
+      await renameGroup(target.id, name);
+      await reloadGroups();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+
+  const handleDeleteGroup = async (group: Group) => {
+    setConfirmDeleteGroup(null);
+    try {
+      if (activeGroupRef.current === group.id) await switchGroup(null);
+      await deleteGroup(group.id);
+      await reloadGroups();
+      toast.show(`已删除分组「${group.name}」，组内便签已移回未分组`);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+
+  /** 把便签移到其他分组（或移出分组）。 */
+  const moveNoteToGroup = async (noteId: string, groupId: string | null) => {
+    try {
+      if (draftRef.current?.id === noteId) {
+        await flushSave();
+        dirtyRef.current = false;
+      }
+      await setNoteGroup(noteId, groupId, MAIN_SOURCE);
+      const list = await listNotes();
+      setNotes(list);
+      const name = groupId ? groups.find((g) => g.id === groupId)?.name ?? "分组" : "未分组";
+      toast.show(`已移动到「${name}」`);
+      if (draftRef.current?.id === noteId && (groupId ?? null) !== activeGroupRef.current) {
+        cancelPendingSave();
+        setDraft(null);
+        setActiveId(null);
+        const next = list.find((note) => (note.groupId ?? null) === (groupId ?? null));
+        if (next) void selectNote(next.id);
+      }
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
 
   // 搜索：输入防抖 180ms，交给后端全文检索（标题/标签/正文）
   const onSearchChange = (value: string) => {
@@ -537,6 +702,24 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       }
     }, 180);
   };
+
+  // 便签右键菜单：点击外部关闭
+  useEffect(() => {
+    if (!noteMenu) return;
+    const close = (event: MouseEvent) => {
+      if ((event.target as HTMLElement).closest(".note-menu, .menu-pop")) return;
+      setNoteMenu(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setNoteMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [noteMenu]);
 
   // 若当前激活标签被删没了，回到全部
   useEffect(() => {
@@ -575,7 +758,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       />
       {surface === "board" ? (
         <BoardWorkspaceLazy
-          notes={notes}
+          key={activeGroup ?? "__ungrouped__"}
+          group={activeGroup}
+          notes={groupNotes}
           notesReady={loaded}
           dataDir={dataDir}
           reloadNotes={reloadList}
@@ -594,6 +779,38 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             新建便签
           </button>
 
+          <div className="sidebar-section-title">分组</div>
+          <button
+            className={`nav-item group-item${activeGroup === null ? " active" : ""}`}
+            onClick={() => void switchGroup(null)}
+            title="未分组便签"
+          >
+            <IconAll size={15} />
+            <span className="group-name">未分组</span>
+            <span className="nav-count">{groupCount.get("") ?? 0}</span>
+          </button>
+          {groups.map((group) => (
+            <button
+              key={group.id}
+              className={`nav-item group-item${activeGroup === group.id ? " active" : ""}`}
+              onClick={() => void switchGroup(group.id)}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                setGroupMenu({ group, x: event.clientX, y: event.clientY });
+              }}
+              title="右键重命名 / 删除分组"
+            >
+              <IconFolder size={15} />
+              <span className="group-name">{group.name}</span>
+              <span className="nav-count">{groupCount.get(group.id) ?? 0}</span>
+            </button>
+          ))}
+          <button className="new-group-btn" onClick={() => setGroupDialog("create")} title="新建分组">
+            <IconPlus size={13} />
+            新建分组
+          </button>
+
+          <div className="sidebar-section-title">当前分组</div>
           <button
             className={`nav-item${nav === "all" && !activeTag ? " active" : ""}`}
             onClick={() => {
@@ -602,7 +819,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             }}
           >
             <IconAll size={15} />
-            全部便签
+            {activeGroup === null ? "未分组便签" : groups.find((g) => g.id === activeGroup)?.name ?? "便签"}
             <span className="nav-count">{allCount}</span>
           </button>
           <button
@@ -684,7 +901,10 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
                   key={note.id}
                   note={note}
                   active={note.id === activeId}
+                  draggingOut={dragOutId === note.id}
                   onSelect={(id) => void selectNote(id)}
+                  onDragOutStart={dragToDesktop.onPointerDown}
+                  onContextMenu={(event, id) => setNoteMenu({ noteId: id, x: event.clientX, y: event.clientY, showMove: false })}
                 />
               ))
             )}
@@ -705,6 +925,19 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
                   onBlur={() => void flushSave()}
                 />
                 <div className="tags-row">
+                  <select
+                    className="group-select"
+                    title="所属分组"
+                    value={draft.groupId ?? ""}
+                    onChange={(event) => void moveNoteToGroup(draft.id, event.target.value || null)}
+                  >
+                    <option value="">未分组</option>
+                    {groups.map((group) => (
+                      <option key={group.id} value={group.id}>
+                        {group.name}
+                      </option>
+                    ))}
+                  </select>
                   {draft.tags.map((tag) => (
                     <span key={tag} className="tag-chip">
                       <span>#{tag}</span>
@@ -874,6 +1107,118 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             setConfirmDelete(null);
             void performDelete(target);
           }}
+        />
+      )}
+
+      {noteMenu && (
+        <div
+          className="menu-pop"
+          style={{ left: Math.min(noteMenu.x, window.innerWidth - 190), top: Math.min(noteMenu.y, window.innerHeight - 220) }}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <button
+            className="menu-item"
+            onClick={() => {
+              const id = noteMenu.noteId;
+              setNoteMenu(null);
+              void openTileWindow(id).then(() => toast.show("已钉到桌面")).catch((err) => toast.error(errorMessage(err)));
+            }}
+          >
+            固定到桌面磁贴
+          </button>
+          <button className="menu-item" onClick={() => setNoteMenu({ ...noteMenu, showMove: !noteMenu.showMove })}>
+            移动到分组 {noteMenu.showMove ? "▾" : "▸"}
+          </button>
+          {noteMenu.showMove && (
+            <>
+              <button
+                className="menu-item"
+                disabled={activeGroup === null}
+                onClick={() => {
+                  const id = noteMenu.noteId;
+                  setNoteMenu(null);
+                  void moveNoteToGroup(id, null);
+                }}
+              >
+                ↳ 未分组
+              </button>
+              {groups
+                .filter((group) => group.id !== activeGroup)
+                .map((group) => (
+                  <button
+                    key={group.id}
+                    className="menu-item"
+                    onClick={() => {
+                      const id = noteMenu.noteId;
+                      setNoteMenu(null);
+                      void moveNoteToGroup(id, group.id);
+                    }}
+                  >
+                    ↳ {group.name}
+                  </button>
+                ))}
+            </>
+          )}
+        </div>
+      )}
+
+      {groupDialog === "create" && (
+        <PromptDialog
+          title="新建分组"
+          label="分组名称"
+          placeholder="例如：期末复习、PCB 笔记"
+          confirmText="创建"
+          onConfirm={(value) => void handleCreateGroup(value)}
+          onCancel={() => setGroupDialog(null)}
+        />
+      )}
+
+      {groupDialog === "rename" && groupMenu && (
+        <PromptDialog
+          title="重命名分组"
+          label="分组名称"
+          initialValue={groupMenu.group.name}
+          confirmText="保存"
+          onConfirm={(value) => void handleRenameGroup(value)}
+          onCancel={() => setGroupDialog(null)}
+        />
+      )}
+
+      {groupMenu && groupDialog === null && (
+        <div
+          className="menu-pop"
+          style={{ left: Math.min(groupMenu.x, window.innerWidth - 170), top: Math.min(groupMenu.y, window.innerHeight - 110) }}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <button
+            className="menu-item"
+            onClick={() => {
+              setGroupDialog("rename");
+            }}
+          >
+            重命名…
+          </button>
+          <button
+            className="menu-item danger"
+            onClick={() => {
+              const target = groupMenu.group;
+              setGroupMenu(null);
+              setConfirmDeleteGroup(target);
+            }}
+          >
+            删除分组
+          </button>
+        </div>
+      )}
+
+      {confirmDeleteGroup && (
+        <ConfirmDialog
+          title="删除分组"
+          message={`确定要删除分组「${confirmDeleteGroup.name}」吗？组内便签不会删除，会移回「未分组」，该分组的脑图布局会被清除。`}
+          confirmText="删除"
+          danger
+          onCancel={() => setConfirmDeleteGroup(null)}
+          onConfirm={() => void handleDeleteGroup(confirmDeleteGroup)}
         />
       )}
 

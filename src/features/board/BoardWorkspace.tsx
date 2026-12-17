@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
+import { cursorPosition } from "@tauri-apps/api/window";
 import type { NoteMeta } from "../../types";
 import { ConfirmDialog } from "../../components/Dialog";
 import {
@@ -10,7 +11,7 @@ import {
   IconMinus,
   IconPlus,
 } from "../../components/Icons";
-import { deleteNote, errorMessage, openTileWindow } from "../notes/api";
+import { deleteNote, errorMessage, openTileWindow, openTileWindowAt } from "../notes/api";
 import { displayTitle } from "../notes/noteUtils";
 import { BoardCard } from "./BoardCard";
 import { EdgeLayer, type EdgeLayerHandle } from "./EdgeLayer";
@@ -38,6 +39,8 @@ import { BOARD_SOURCE, useBoardState } from "./useBoardState";
 import { boundsOfPoints, useViewport } from "./useViewport";
 
 export interface BoardWorkspaceProps {
+  /** 当前脑图所属分组（null = 未分组）；组内便签列表由 MainWindow 过滤后传入 */
+  group: string | null;
   notes: NoteMeta[];
   /** 便签列表是否已完成首次加载（未就绪时不与便签对齐，避免把节点当成已删除清掉） */
   notesReady: boolean;
@@ -86,7 +89,7 @@ function escapeId(id: string): string {
  * - 双击卡片 → 挂载唯一编辑器覆盖层，失焦保存后卸载
  */
 export default function BoardWorkspace(props: BoardWorkspaceProps) {
-  const { notes, notesReady, dataDir, reloadNotes, onCreateNote, focusNoteId, onFocusHandled, onError, onToast } = props;
+  const { group, notes, notesReady, dataDir, reloadNotes, onCreateNote, focusNoteId, onFocusHandled, onError, onToast } = props;
 
   const canvasRef = useRef<HTMLDivElement>(null);
   const edgeLayerRef = useRef<EdgeLayerHandle>(null);
@@ -105,7 +108,7 @@ export default function BoardWorkspace(props: BoardWorkspaceProps) {
   const callbacksRef = useRef({ onError, onToast, reloadNotes, onCreateNote, onFocusHandled });
   callbacksRef.current = { onError, onToast, reloadNotes, onCreateNote, onFocusHandled };
 
-  const { board, loaded, commit, flush, reload } = useBoardState(notes, notesReady, (message) => callbacksRef.current.onError(message));
+  const { board, loaded, commit, flush, reload } = useBoardState(notes, notesReady, group, (message) => callbacksRef.current.onError(message));
   const boardRef = useRef(board);
   boardRef.current = board;
 
@@ -259,6 +262,8 @@ export default function BoardWorkspace(props: BoardWorkspaceProps) {
   // ---------------- 拖动 ----------------
   const dragRef = useRef<DragState | null>(null);
   const dropTargetRef = useRef<string | null>(null);
+  /** 拖动中指针是否已移出应用窗口（用于「拖到桌面 → 生成磁贴」） */
+  const outsideRef = useRef(false);
 
   const handleCardPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>, noteId: string) => {
@@ -313,6 +318,13 @@ export default function BoardWorkspace(props: BoardWorkspaceProps) {
       drag.moved = true;
       drag.lastDx = rawDx;
       drag.lastDy = rawDy;
+      const outside =
+        event.clientX < 0 || event.clientY < 0 || event.clientX > window.innerWidth || event.clientY > window.innerHeight;
+      if (outside !== outsideRef.current) {
+        outsideRef.current = outside;
+        el.classList.toggle("drag-outside", outside);
+      }
+      if (outside) return; // 指针在窗口外：卡片停在原处，松手即生成桌面磁贴
       for (const id of drag.subtree) {
         const start = drag.startPoints[id];
         if (!start) continue;
@@ -346,11 +358,28 @@ export default function BoardWorkspace(props: BoardWorkspaceProps) {
       dragRef.current = null;
       const target = dropTargetRef.current;
       dropTargetRef.current = null;
+      const wasOutside = outsideRef.current;
+      outsideRef.current = false;
+      canvasRef.current?.classList.remove("drag-outside");
       setDraggingId(null);
       setDropTargetId(null);
       const currentBoard = boardRef.current;
       if (!drag || !currentBoard) return;
       if (!drag.moved) return;
+      if (wasOutside) {
+        // 拖出应用窗口：在鼠标位置生成桌面磁贴（等价于从这个便签「变回桌面便签」）
+        edgeLayerRef.current?.reset();
+        void (async () => {
+          try {
+            const pos = await cursorPosition();
+            await openTileWindowAt(drag.id, pos.x, pos.y);
+            callbacksRef.current.onToast("已拖到桌面生成磁贴");
+          } catch (err) {
+            callbacksRef.current.onError(errorMessage(err));
+          }
+        })();
+        return;
+      }
       const dx = drag.lastDx;
       const dy = drag.lastDy;
       if (target && !wouldCreateCycle(currentBoard, drag.id, target)) {

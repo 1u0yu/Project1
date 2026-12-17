@@ -19,8 +19,13 @@ export function getNote(id: string): Promise<Note> {
   return invoke("notes_get", { id });
 }
 
-export function createNote(source: string): Promise<Note> {
-  return invoke("notes_create", { source });
+export function createNote(source: string, groupId?: string | null): Promise<Note> {
+  return invoke("notes_create", { source, groupId: groupId ?? null });
+}
+
+/** 把便签移动到指定分组（null 表示移出分组为未分组）。 */
+export function setNoteGroup(id: string, groupId: string | null, source: string): Promise<NoteMeta> {
+  return invoke("notes_set_group", { id, groupId, source });
 }
 
 export function saveNote(id: string, patch: NotePatch, source: string): Promise<NoteMeta> {
@@ -75,6 +80,11 @@ export function setSettings(settings: Settings): Promise<Settings> {
 
 export function openTileWindow(noteId: string): Promise<void> {
   return invoke("open_tile_window", { noteId });
+}
+
+/** 在鼠标位置（物理像素坐标）创建桌面磁贴：从主窗口列表/脑图把便签拖到桌面时使用。 */
+export function openTileWindowAt(noteId: string, x: number, y: number): Promise<void> {
+  return invoke("open_tile_window_at", { noteId, x, y });
 }
 
 export function hideQuickWindow(): Promise<void> {

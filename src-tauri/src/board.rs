@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const BOARD_FILE: &str = "board.json";
+/// 分组脑图文件存放的子目录：`boards/<groupId>.json`；未分组仍为 `board.json`
+pub const BOARDS_DIR: &str = "boards";
 
 fn default_version() -> u32 {
     1
@@ -124,13 +126,33 @@ pub fn default_position(note_id: &str) -> (f64, f64) {
     (80.0 + col * 280.0, 80.0 + row * 200.0)
 }
 
+/// 未分组脑图的文件路径（`board.json`），保留给旧调用方。
 pub fn board_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(BOARD_FILE)
+    board_path_for(data_dir, "")
 }
 
-/// 读取 board.json；文件缺失或损坏时返回空板（不阻塞应用启动）。
+/// 指定分组 key 的脑图文件路径：key 为空串表示未分组（`board.json`），
+/// 否则为 `boards/<key>.json`（key 只保留字母数字、`-`、`_`）。
+pub fn board_path_for(data_dir: &Path, key: &str) -> PathBuf {
+    if key.is_empty() {
+        data_dir.join(BOARD_FILE)
+    } else {
+        let safe: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
+        data_dir.join(BOARDS_DIR).join(format!("{safe}.json"))
+    }
+}
+
+/// 读取未分组脑图；文件缺失或损坏时返回空板（不阻塞应用启动）。
 pub fn load_board(data_dir: &Path) -> Board {
-    fs::read_to_string(board_path(data_dir))
+    load_board_for(data_dir, "")
+}
+
+pub fn load_board_for(data_dir: &Path, key: &str) -> Board {
+    fs::read_to_string(board_path_for(data_dir, key))
         .ok()
         .and_then(|text| serde_json::from_str::<Board>(&text).ok())
         .map(normalize_board)
@@ -138,8 +160,27 @@ pub fn load_board(data_dir: &Path) -> Board {
 }
 
 pub fn save_board(data_dir: &Path, board: &Board) -> Result<(), AppError> {
-    fs::create_dir_all(data_dir)?;
-    write_json_atomic(&board_path(data_dir), board)
+    save_board_for(data_dir, "", board)
+}
+
+pub fn save_board_for(data_dir: &Path, key: &str, board: &Board) -> Result<(), AppError> {
+    let path = board_path_for(data_dir, key);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_json_atomic(&path, board)
+}
+
+/// 删除某个分组的脑图文件（删除分组时调用）。
+pub fn remove_board_for(data_dir: &Path, key: &str) -> Result<(), AppError> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    let path = board_path_for(data_dir, key);
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 /// 基础规范化：坐标/缩放取合法值、去掉空连线等。
