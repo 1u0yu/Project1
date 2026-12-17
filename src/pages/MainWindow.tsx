@@ -8,6 +8,8 @@ import { ConfirmDialog, MoreMenu } from "../components/Dialog";
 import { SettingsPanel } from "../components/SettingsPanel";
 import { MarkdownPreviewLazy } from "../features/markdown/MarkdownPreviewLazy";
 import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/MarkdownEditorLazy";
+import { BoardWorkspaceLazy } from "../features/board/BoardWorkspaceLazy";
+import "../features/board/board.css";
 import { useImageInsert } from "../features/images/useImageInsert";
 import { useFileDrop } from "../features/images/useFileDrop";
 import {
@@ -26,6 +28,7 @@ import { collectTags, displayTitle, filterNotes, normalizeTag } from "../feature
 import { exportFileName, upsertMeta } from "../features/notes/merge";
 import {
   IconAll,
+  IconBoard,
   IconClose,
   IconEdit,
   IconEye,
@@ -75,6 +78,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const [confirmDelete, setConfirmDelete] = useState<NoteMeta | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  // 主窗口双态：便签（列表 + 编辑）｜脑图（按需懒加载）
+  const [surface, setSurface] = useState<"notes" | "board">("notes");
+  const [boardFocusId, setBoardFocusId] = useState<string | null>(null);
 
   const editorRef = useRef<MarkdownEditorHandle>(null);
   const searchTimerRef = useRef<number | null>(null);
@@ -263,6 +269,28 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       unlisten?.();
     };
   }, [reloadList, cancelPendingSave, selectNote]);
+
+  // 迷你树磁贴内双击节点：切到脑图并聚焦该便签
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const off = await listen<string>("tree-tile-focus-note", (event) => {
+          setSurface("board");
+          setBoardFocusId(event.payload);
+        });
+        if (cancelled) off();
+        else unlisten = off;
+      } catch {
+        // 忽略
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // 初始：优先选中第一条（或保持上次所选）
   useEffect(() => {
@@ -520,7 +548,44 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
 
   return (
     <div className="app-shell">
-      <Titlebar />
+      <Titlebar
+        center={
+          <div className="mode-switch surface-switch" role="tablist" aria-label="视图切换">
+            <button
+              className={surface === "notes" ? "active" : ""}
+              onClick={() => setSurface("notes")}
+              title="便签：列表与编辑"
+            >
+              <IconAll size={13} />
+              便签
+            </button>
+            <button
+              className={surface === "board" ? "active" : ""}
+              onClick={() => {
+                void flushSave();
+                setSurface("board");
+              }}
+              title="脑图：自由组合卡片"
+            >
+              <IconBoard size={13} />
+              脑图
+            </button>
+          </div>
+        }
+      />
+      {surface === "board" ? (
+        <BoardWorkspaceLazy
+          notes={notes}
+          notesReady={loaded}
+          dataDir={dataDir}
+          reloadNotes={reloadList}
+          onCreateNote={() => void handleCreate()}
+          focusNoteId={boardFocusId}
+          onFocusHandled={() => setBoardFocusId(null)}
+          onError={(message) => toastRef.current.error(message)}
+          onToast={(message) => toastRef.current.show(message)}
+        />
+      ) : (
       <div className="main-body">
         {/* ---------- 侧栏 ---------- */}
         <aside className="sidebar">
@@ -784,6 +849,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
           )}
         </section>
       </div>
+      )}
 
       {/* ---------- 浮层 ---------- */}
       {menuAnchor && draft && (

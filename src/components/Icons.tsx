@@ -131,3 +131,42 @@ export const IconLeaf = (p: IconProps) => (
     <path d="M5 19c3-4 6-7 10-9" />
   </Svg>
 );
+
+export const IconBoard = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="3" y="8.5" width="6" height="6" rx="1.5" />
+    <rect x="15" y="3" width="6" height="6" rx="1.5" />
+    <rect x="15" y="15" width="6" height="6" rx="1.5" />
+    <path d="M9 11.5h2.5c.6 0 1-.4 1-1V6.5c0-.6.4-1 1-1H15M12.5 11.5c0 .6.4 1 1 1H15" />
+  </Svg>
+);
+export const IconBranch = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="6" cy="5" r="2" />
+    <circle cx="6" cy="19" r="2" />
+    <circle cx="18" cy="9" r="2" />
+    <circle cx="18" cy="17" r="2" />
+    <path d="M6 7v10M8 9h5c.6 0 1 .4 1 1v5c0 .6.4 1 1 1h1M8 17h3c.6 0 1-.4 1-1v-6c0-.6.4-1 1-1h3" />
+  </Svg>
+);
+export const IconLink = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2" />
+    <path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2" />
+  </Svg>
+);
+export const IconMinus = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M5 12h14" />
+  </Svg>
+);
+export const IconFit = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+  </Svg>
+);
+export const IconChevron = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="m9 6 6 6-6 6" />
+  </Svg>
+);

@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { IconClose, IconMaximize, IconMinimize } from "./Icons";
 
@@ -6,7 +6,7 @@ import { IconClose, IconMaximize, IconMinimize } from "./Icons";
  * 自绘标题栏：空白区域可拖动窗口，右侧为最小化 / 最大化 / 关闭。
  * 关闭按钮由后端拦截并转为「隐藏到托盘」或退出（取决于设置）。
  */
-export function Titlebar() {
+export function Titlebar(props: { center?: ReactNode } = {}) {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -26,7 +26,7 @@ export function Titlebar() {
 
   const startDrag = (event: MouseEvent) => {
     if (event.button !== 0) return;
-    if ((event.target as HTMLElement).closest(".titlebar-controls")) return;
+    if ((event.target as HTMLElement).closest(".titlebar-controls, .titlebar-center")) return;
     void getCurrentWindow().startDragging().catch(() => {});
   };
 
@@ -36,6 +36,7 @@ export function Titlebar() {
         <span className="brand-dot" />
         素 笺
       </div>
+      {props.center ? <div className="titlebar-center">{props.center}</div> : null}
       <div className="titlebar-controls">
         <button className="win-btn" title="最小化" onClick={() => void getCurrentWindow().minimize().catch(() => {})}>
           <IconMinimize size={15} />

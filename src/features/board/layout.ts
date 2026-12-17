@@ -109,13 +109,8 @@ export function computeVisibleIds(board: Board): Set<string> {
   return visible;
 }
 
-/**
- * 自顶向下的树形重排（tidy 布局）：每个子树占一段水平区间，
- * 叶子按顺序排开，父节点居中于子节点之上。返回需要移动的节点目标坐标。
- *
- * 传入的 `roots` 保持各自当前的 (x, y) 作为锚点，其后代围绕根居中展开。
- */
-export function layoutTrees(board: Board, roots: string[]): Record<string, Point> {
+/** 树形 tidy 布局的通用实现：根卡片的目标左上角由 anchorFor 决定。 */
+function tidyWithAnchors(board: Board, anchorFor: (root: string, width: number) => Point, anchorOnly: Set<string> | null): Record<string, Point> {
   const positions: Record<string, Point> = {};
   const measured = new Map<string, number>();
 
@@ -153,14 +148,50 @@ export function layoutTrees(board: Board, roots: string[]): Record<string, Point
     }
   };
 
-  for (const root of roots) {
-    const node = board.nodes[root];
-    if (!node) continue;
+  for (const root of rootsSorted(board)) {
+    if (anchorOnly && !anchorOnly.has(root)) continue;
     const width = measure(root);
-    // 根保持原位：把区间左端放在能让根卡片正好落在 node.x 的位置
-    place(root, node.x - (width - CARD_W) / 2, node.y);
+    const anchor = anchorFor(root, width);
+    place(root, anchor.x - (width - CARD_W) / 2, anchor.y);
   }
   return positions;
+}
+
+/** 根节点列表（parentId 为空或指向不存在节点），按 x 再按 id 排序。 */
+export function rootsSorted(board: Board): string[] {
+  const roots: string[] = [];
+  for (const [id, node] of Object.entries(board.nodes)) {
+    if (!node.parentId || !board.nodes[node.parentId] || node.parentId === id) roots.push(id);
+  }
+  roots.sort((a, b) => {
+    const ax = board.nodes[a].x;
+    const bx = board.nodes[b].x;
+    return ax !== bx ? ax - bx : a < b ? -1 : a > b ? 1 : 0;
+  });
+  return roots;
+}
+
+/**
+ * 自顶向下的树形重排（tidy 布局）：每个子树占一段水平区间，
+ * 叶子按顺序排开，父节点居中于子节点之上。返回需要移动的节点目标坐标。
+ *
+ * 传入的 `roots` 保持各自当前的 (x, y) 作为锚点，其后代围绕根居中展开。
+ */
+export function layoutTrees(board: Board, roots: string[]): Record<string, Point> {
+  return tidyWithAnchors(board, (root) => {
+    const node = board.nodes[root];
+    return { x: node.x, y: node.y };
+  }, new Set(roots));
+}
+
+/** 全图整理：所有根从左上角开始按行排开，每棵树各自紧凑展开。 */
+export function layoutForest(board: Board): Record<string, Point> {
+  let cursor = 80;
+  return tidyWithAnchors(board, (_root, width) => {
+    const point = { x: cursor, y: 80 };
+    cursor += width + H_GAP * 3;
+    return point;
+  }, null);
 }
 
 /** 找到某节点所属的根（沿 parentId 向上）。 */
@@ -299,4 +330,67 @@ export function viewportCentering(zoom: number, viewW: number, viewH: number, po
 /** 构造单个节点对象（新便签加入脑图时使用）。 */
 export function makeNode(point: Point, parentId: string | null = null): BoardNode {
   return { x: point.x, y: point.y, parentId, collapsed: false, pinned: false };
+}
+
+/** 卡片顶部色条配色（按 noteId 哈希稳定选取，明暗主题通用） */
+const CARD_COLORS = ["#7c9a6d", "#c98b5a", "#6e8fb5", "#b07aa8", "#c2a04a", "#5fa39a"];
+
+export function cardColor(noteId: string): string {
+  let hash = 2166136261 >>> 0;
+  for (let i = 0; i < noteId.length; i++) {
+    hash ^= noteId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return CARD_COLORS[hash % CARD_COLORS.length];
+}
+
+/**
+ * 把 board 与便签列表对齐：为没有节点的便签补默认坐标节点，丢弃已删除便签的节点，
+ * 并清理悬空父子引用、连线和迷你树根。返回新 board 与是否发生变化。
+ */
+export function syncBoardWithNotes(board: Board, noteIds: string[]): { board: Board; changed: boolean } {
+  const valid = new Set(noteIds);
+  const nodes: Record<string, BoardNode> = {};
+  let changed = false;
+  for (const id of noteIds) {
+    const existing = board.nodes[id];
+    if (existing) {
+      nodes[id] = existing;
+    } else {
+      nodes[id] = makeNode(defaultBoardPosition(id));
+      changed = true;
+    }
+  }
+  for (const id of Object.keys(board.nodes)) {
+    if (!valid.has(id)) changed = true;
+  }
+  for (const id of Object.keys(nodes)) {
+    const node = nodes[id];
+    if (node.parentId && (!nodes[node.parentId] || node.parentId === id)) {
+      nodes[id] = { ...node, parentId: null };
+      changed = true;
+    }
+  }
+  const edges = board.edges.filter((edge) => nodes[edge.from] && nodes[edge.to] && edge.from !== edge.to);
+  if (edges.length !== board.edges.length) changed = true;
+  let rootId = board.treeTile.rootId;
+  if (rootId && !nodes[rootId]) {
+    rootId = null;
+    changed = true;
+  }
+  if (!changed) return { board, changed: false };
+  return {
+    board: { ...board, nodes, edges, treeTile: { ...board.treeTile, rootId } },
+    changed: true,
+  };
+}
+
+/** 把一批布局坐标应用到 board 的节点上（返回新 board，不修改入参）。 */
+export function applyPositions(board: Board, positions: Record<string, Point>): Board {
+  const nodes: Record<string, BoardNode> = {};
+  for (const [id, node] of Object.entries(board.nodes)) {
+    const point = positions[id];
+    nodes[id] = point ? { ...node, x: point.x, y: point.y } : node;
+  }
+  return { ...board, nodes };
 }
