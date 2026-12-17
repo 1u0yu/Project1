@@ -236,3 +236,15 @@ Project_0/
    - 分组脑图：`board.rs` 新增 `boards/<groupId>.json` 路径与 `load_board_for / save_board_for / remove_board_for`；`AppState.board` 改为 `boards: Mutex<HashMap<String, Board>>`（key 空串 = 未分组），启动/切换数据目录时 `load_all_boards` 载入全部分组并按组内便签清理；`board_get/save/sanitize` 增加 `group` 参数；`notes_set_group` 在切换分组时同步把节点从旧组脑图移到新组脑图；`notes_merge` 跨组合并只移除源节点；`groups_delete` 把组内便签移回未分组并删除分组脑图文件。
    - 前端：MainWindow 增加 `groups` 状态、侧栏「分组」区（未分组 + 各分组 + 新建分组，右键重命名/删除）、`PromptDialog` 输入弹窗；当前分组过滤便签列表与标签；脑图使用 `group={activeGroup}` 且 `key` 使切换分组时重挂载重新加载 board；编辑区标签行左侧「所属分组」下拉；便签列表右键菜单「固定到桌面磁贴 / 移动到分组」；迷你树磁贴改为 `tree_tile_get` 读取当前钉选根所在分组，双击聚焦事件带 `group` 使主窗口切到对应分组脑图。
    - 冒烟验证（Xvfb + release）：新建分组 `PCB notes` → 新建便签自动归属该分组 → 切到脑图后生成 `boards/<groupId>.json` 并自动适配视口；编辑器滚动与预览换行截图确认。
+
+
+## 14. 迭代记录（2026-12-17 晚）：磁贴可编辑、多快捷便签、脑图快捷入口
+
+1. **桌面磁贴可编辑**（`TileNote.tsx`）：标题栏新增「编辑/预览」切换、插入图片、在脑图中打开按钮；编辑态渲染标题输入 + 懒加载 `MarkdownEditor`，500ms 防抖 `saveNote(id, {title, content}, "tile")` 自动保存，失焦/切换预览/关闭/退出前立即落盘；`notes-changed` 仅在无未保存修改时回读，避免覆盖正在输入的内容；支持粘贴/拖入图片。窗口尺寸小，编辑态 CSS 约束 `.tile-editor` 高度让编辑器内部滚动。
+2. **多快捷便签**（`desktop.rs` / `QuickNote.tsx` / `App.tsx` / capabilities）：
+   - `QUICK_LABEL="quick"` 改为前缀 `QUICK_PREFIX="quick-"`；`open_quick_window` 用 `AtomicU64` 序号生成唯一 label（`quick-1`、`quick-2`…），先广播 `flush-notes` 让桌面已有的快捷便签立即落盘（默认分组 `groupId=null` 未分组），新窗口相对上一个快捷窗口向右下错开 28px；窗口仍为 360×420、无边框、置顶、不占任务栏。
+   - 所有快捷键/托盘「新建快捷便签」每次都是新建，不再隐藏/复用旧窗口；`quick` 标签保留兼容。
+   - 关闭：Rust 拦截 `CloseRequested`（`is_quick_label`）→ `prevent_close` 并全局广播 `quick-close-requested`（载荷为窗口 label）；前端比对 label 后 `flushSave` → 空便签 `deleteNote` → `getCurrentWindow().destroy()`（销毁而非 close，避免再次触发关闭拦截）。`Esc`/×/点空白行为一致；监听 `flush-notes`/`sujian:flush` 保存。空便签清理仍带 `source:"quick"`，其它快捷窗口被外部删除时直接销毁自身。
+   - 能力文件 `windows` 增加 `"quick-*"`；`App.tsx` 将 `label === "quick" || label.startsWith("quick-")` 路由到 `QuickNote`（窗口内通过 `getCurrentWindow().label` 区分）。
+3. **快捷到达脑图**：`lib.rs` 新增 `open_board_view(note_id?)`：显示主窗口；有 noteId 时复用 `focus_note_in_board`（切分组 + 聚焦），否则广播 `open-board`。入口：快捷便签/磁贴标题栏 `IconBoard` 按钮（带当前便签 id）；主窗口便签右键菜单「在脑图中打开」；编辑工具栏 `IconBoard` 按钮；侧栏当前分组下「本组脑图」；`Ctrl+B` 切换便签/脑图；托盘菜单「打开脑图」（`tray-board`）。
+4. **冒烟验证**（Xvfb + release）：Ctrl+Space 两次生成两个 `快捷便签` 窗口（位置 460,190 与 488,218，几何互不重叠），分别输入后两条便签均保存为 `groupId=null` 且互不覆盖；再次输入第一个窗口内容仍可编辑并保存；点 × 关闭有内容窗口 → 窗口消失、内容保留；关闭空窗口 → 窗口消失、便签被删除；连续 3 次开/关循环后仍可正常呼出；快捷便签点「在脑图中打开」→ 主窗口显示并切到脑图并聚焦该便签（卡片可见）；磁贴点编辑按钮进入编辑态，输入后 500ms 自动写入便签 JSON，再点切回预览显示新内容。

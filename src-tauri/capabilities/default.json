@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "素笺主窗口、快捷便签与磁贴窗口的权限",
-  "windows": ["main", "quick", "tile-*"],
+  "windows": ["main", "quick", "quick-*", "tile-*"],
   "permissions": [
     "core:default",
     "core:window:allow-show",

@@ -609,12 +609,6 @@ async fn open_tile_window_at(app: AppHandle, note_id: String, x: f64, y: f64) ->
     desktop::open_tile_window_at(&app, &note_id, x, y)
 }
 
-#[tauri::command]
-fn hide_quick_window(app: AppHandle) -> Result<(), AppError> {
-    desktop::hide_quick_window(&app);
-    Ok(())
-}
-
 // ---------- 桌面迷你树磁贴命令 ----------
 
 #[tauri::command]
@@ -626,6 +620,19 @@ async fn open_tree_tile(app: AppHandle, root_id: String) -> Result<(), AppError>
 fn close_tree_tile(app: AppHandle) -> Result<(), AppError> {
     desktop::close_tree_tile(&app);
     Ok(())
+}
+
+/// 快捷便签/桌面磁贴里点「在脑图中打开」：显示主窗口并切到该便签所在分组的脑图、聚焦该便签。
+#[tauri::command]
+fn open_board_view(app: AppHandle, state: State<AppState>, note_id: Option<String>) -> Result<(), AppError> {
+    desktop::show_main_window(&app);
+    match note_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(note_id) => focus_note_in_board(app, state, note_id.to_string()),
+        None => {
+            let _ = app.emit("open-board", ());
+            Ok(())
+        }
+    }
 }
 
 /// 迷你树磁贴里双击节点：显示主窗口并通知它切到该便签所在分组的脑图、聚焦该便签。
@@ -801,10 +808,10 @@ pub fn run() {
             settings_set,
             open_tile_window,
             open_tile_window_at,
-            hide_quick_window,
             open_tree_tile,
             close_tree_tile,
             focus_note_in_board,
+            open_board_view,
             board_set_collapsed,
             quit_now,
         ])

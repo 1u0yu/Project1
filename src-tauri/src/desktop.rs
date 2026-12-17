@@ -3,6 +3,7 @@
 use crate::board;
 use crate::error::AppError;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::settings::{self, TileBounds};
 use crate::shortcut::{self, Key};
 use crate::AppState;
@@ -16,7 +17,13 @@ use tauri::{
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
 
 const MAIN_LABEL: &str = "main";
-const QUICK_LABEL: &str = "quick";
+/// 快捷便签窗口前缀：每个快捷便签是独立窗口（quick-1、quick-2…），可同时留在桌面编辑
+const QUICK_PREFIX: &str = "quick-";
+static QUICK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_quick_label(label: &str) -> bool {
+    label == "quick" || label.starts_with(QUICK_PREFIX)
+}
 const TILE_PREFIX: &str = "tile-";
 /// 桌面迷你树磁贴：全局唯一的复用窗口（label 同时匹配 tile-* 权限）
 const TREE_TILE_LABEL: &str = "tile-tree";
@@ -53,10 +60,11 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
 fn setup_tray(app: &App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
-    let quick_item = MenuItem::with_id(app, "tray-quick", "快捷便签", true, None::<&str>)?;
+    let board_item = MenuItem::with_id(app, "tray-board", "打开脑图", true, None::<&str>)?;
+    let quick_item = MenuItem::with_id(app, "tray-quick", "新建快捷便签", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quick_item, &separator, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &board_item, &quick_item, &separator, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("素笺")
@@ -64,6 +72,10 @@ fn setup_tray(app: &App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-show" => show_main_window(app),
+            "tray-board" => {
+                show_main_window(app);
+                let _ = app.emit("open-board", ());
+            }
             "tray-quick" => dispatch_toggle_quick(app),
             "tray-quit" => request_quit(app),
             _ => {}
@@ -108,29 +120,30 @@ pub fn dispatch_toggle_quick(app: &AppHandle) {
     // 统一放到独立线程创建/显示（Tauri 会把窗口创建消息转发回主事件循环）。
     let handle = app.clone();
     std::thread::spawn(move || {
-        if let Err(err) = toggle_quick_window(&handle) {
-            eprintln!("切换快捷便签窗口失败：{err}");
+        if let Err(err) = open_quick_window(&handle) {
+            eprintln!("打开快捷便签窗口失败：{err}");
         }
     });
 }
 
-pub fn toggle_quick_window(app: &AppHandle) -> Result<(), AppError> {
-    if let Some(window) = app.get_webview_window(QUICK_LABEL) {
-        if window.is_visible().unwrap_or(false) {
-            window.hide()?;
-            let _ = app.emit("quick-window-hidden", ());
-        } else {
-            window.show()?;
-            let _ = window.set_focus();
-            let _ = app.emit("quick-window-shown", ());
+/// 新建一个快捷便签窗口：桌面已有的快捷便签保持显示、继续自动保存到未分组；
+/// 本次呼出总是新开一个独立窗口（label 形如 `quick-<序号>`），互不覆盖。
+pub fn open_quick_window(app: &AppHandle) -> Result<(), AppError> {
+    // 先广播 flush，让已在桌面上的快捷便签立即把未落盘内容保存（自动保存到默认的未分组）
+    let _ = app.emit("flush-notes", ());
+    let (x, y) = next_quick_position(app);
+    let label = loop {
+        let n = QUICK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("{QUICK_PREFIX}{n}");
+        if app.get_webview_window(&candidate).is_none() {
+            break candidate;
         }
-        return Ok(());
-    }
-
-    let window = WebviewWindowBuilder::new(app, QUICK_LABEL, WebviewUrl::App("index.html".into()))
+    };
+    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title("快捷便签")
         .inner_size(360.0, 420.0)
         .min_inner_size(280.0, 240.0)
+        .position(x, y)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -141,10 +154,37 @@ pub fn toggle_quick_window(app: &AppHandle) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn hide_quick_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(QUICK_LABEL) {
-        let _ = window.hide();
+/// 新快捷便签窗口的位置：若已有快捷便签则沿着最新一个向右下错开 28px，否则放在主屏中央。
+fn next_quick_position(app: &AppHandle) -> (f64, f64) {
+    let windows = app.webview_windows();
+    let mut anchor: Option<(u64, f64, f64)> = None;
+    for (label, window) in &windows {
+        if !is_quick_label(label) {
+            continue;
+        }
+        let seq = label
+            .strip_prefix(QUICK_PREFIX)
+            .and_then(|rest| rest.parse::<u64>().ok())
+            .unwrap_or(0);
+        if anchor.map(|(best, _, _)| seq > best).unwrap_or(true) {
+            if let Ok(pos) = window.outer_position() {
+                let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                anchor = Some((seq, pos.x as f64 / scale, pos.y as f64 / scale));
+            }
+        }
     }
+    if let Some((_, x, y)) = anchor {
+        return (x + 28.0, y + 28.0);
+    }
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor().max(0.5);
+        let origin = monitor.position();
+        let size = monitor.size();
+        let x = origin.x as f64 / scale + ((size.width as f64 / scale - 360.0) / 2.0).max(0.0);
+        let y = origin.y as f64 / scale + ((size.height as f64 / scale - 420.0) / 2.0).max(0.0);
+        return (x.max(0.0), y.max(0.0));
+    }
+    (120.0, 120.0)
 }
 
 pub fn open_tile_window(app: &AppHandle, note_id: &str) -> Result<(), AppError> {
@@ -427,11 +467,11 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                 request_quit(app);
             }
         }
-        WindowEvent::CloseRequested { api, .. } if label == QUICK_LABEL => {
-            // 快捷便签不真正关闭，隐藏后复用（下次呼出直接显示）。
+        WindowEvent::CloseRequested { api, .. } if is_quick_label(&label) => {
+            // 快捷便签关闭前让前端先落盘并清理空便签，再由前端销毁该窗口
+            // （全局广播 + 标签载荷：前端 listen 默认注册为 Any 目标，emit_to 定向不到）
             api.prevent_close();
-            let _ = window.hide();
-            let _ = app.emit("quick-window-hidden", ());
+            let _ = app.emit("quick-close-requested", label.clone());
         }
         WindowEvent::CloseRequested { .. } if label == TREE_TILE_LABEL => {
             save_tile_bounds(window, &label);

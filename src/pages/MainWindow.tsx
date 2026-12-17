@@ -347,6 +347,28 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
     };
   }, [reloadList, cancelPendingSave, selectNote]);
 
+  // 托盘菜单「打开脑图」/ 其它窗口的「在脑图中打开」：切到脑图视图
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const off = await listen("open-board", () => {
+          void flushSave();
+          setSurface("board");
+        });
+        if (cancelled) off();
+        else unlisten = off;
+      } catch {
+        // 忽略
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [flushSave]);
+
   // 迷你树磁贴内双击节点：切到脑图并聚焦该便签
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -424,6 +446,10 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       } else if (ctrl && event.key.toLowerCase() === "f") {
         event.preventDefault();
         document.getElementById("note-search-input")?.focus();
+      } else if (ctrl && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        void flushSave();
+        setSurface((prev) => (prev === "board" ? "notes" : "board"));
       }
     };
     window.addEventListener("keydown", onKey);
@@ -833,6 +859,18 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             置顶
             <span className="nav-count">{pinnedCount}</span>
           </button>
+          <button
+            className="nav-item"
+            title="打开当前分组的脑图 (Ctrl+B)"
+            onClick={() => {
+              void flushSave();
+              setSurface("board");
+            }}
+          >
+            <IconBoard size={15} />
+            本组脑图
+            <span className="nav-count">{groupNotes.length}</span>
+          </button>
 
           <div className="sidebar-section-title">标签</div>
           {tags.length === 0 ? (
@@ -1016,6 +1054,17 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
                 <button className="icon-btn" title="以磁贴固定到桌面（置顶小窗）" onClick={() => void handleOpenTile()}>
                   <IconTile size={16} />
                 </button>
+                <button
+                  className="icon-btn"
+                  title="在脑图中打开 (Ctrl+B)"
+                  onClick={() => {
+                    void flushSave();
+                    setSurface("board");
+                    if (draft) setBoardFocusId(draft.id);
+                  }}
+                >
+                  <IconBoard size={16} />
+                </button>
                 <span className="toolbar-spacer" />
                 <button
                   className="icon-btn"
@@ -1125,6 +1174,18 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             }}
           >
             固定到桌面磁贴
+          </button>
+          <button
+            className="menu-item"
+            onClick={() => {
+              const id = noteMenu.noteId;
+              setNoteMenu(null);
+              void flushSave();
+              setSurface("board");
+              setBoardFocusId(id);
+            }}
+          >
+            在脑图中打开
           </button>
           <button className="menu-item" onClick={() => setNoteMenu({ ...noteMenu, showMove: !noteMenu.showMove })}>
             移动到分组 {noteMenu.showMove ? "▾" : "▸"}

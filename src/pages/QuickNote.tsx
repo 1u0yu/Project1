@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { useToast } from "../components/Toast";
-import { IconClose, IconEdit, IconEye, IconImage } from "../components/Icons";
+import { IconBoard, IconClose, IconEdit, IconEye, IconImage } from "../components/Icons";
 import { MarkdownPreviewLazy } from "../features/markdown/MarkdownPreviewLazy";
 import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/MarkdownEditorLazy";
 import { useImageInsert } from "../features/images/useImageInsert";
 import { useFileDrop } from "../features/images/useFileDrop";
-import { createNote, deleteNote, errorMessage, getNote, hideQuickWindow, saveNote } from "../features/notes/api";
+import { createNote, deleteNote, errorMessage, getNote, openBoardView, saveNote } from "../features/notes/api";
 import { countWords } from "../features/notes/noteUtils";
 import type { Note } from "../types";
 
@@ -19,9 +19,10 @@ function isBlank(note: Note): boolean {
 }
 
 /**
- * 快捷便签小窗：呼出即是一条新便签，输入自动保存；
- * Esc / 点 × 时收起窗口；空便签收起时自动删除，避免留下垃圾条目。
- * 再次呼出时若当前仍是空白便签则直接复用，否则新建一条。
+ * 快捷便签小窗：每次快捷键呼出都新建一个独立窗口（label 为 `quick-<序号>`）。
+ * - 已在桌面上的快捷便签保持显示、继续自动保存到默认分组（未分组），可同时编辑多条；
+ * - 本窗口输入自动保存；Esc / 点 × 时保存并关闭，空便签自动删除，避免留下垃圾条目；
+ * - 顶栏「脑图」按钮可把当前便签所在分组在脑图中打开并定位到它。
  */
 export function QuickNote({ dataDir }: { dataDir?: string }) {
   const toast = useToast();
@@ -35,9 +36,8 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
   const editorRef = useRef<MarkdownEditorHandle>(null);
   const [mode, setMode] = useState<"edit" | "preview">("edit");
   const [saveHint, setSaveHint] = useState<"idle" | "saved">("idle");
-  // 防重入：StrictMode 会重复执行挂载 effect，或事件与挂载同时触发，
-  // 没有这个守卫时并发调用 prepareForShow 会各建一条便签。
-  const preparingRef = useRef<Promise<void> | null>(null);
+  // 防重入：StrictMode 会重复执行挂载 effect，没有这个守卫时并发调用会各建一条便签。
+  const creatingRef = useRef<Promise<void> | null>(null);
 
   const insertImage = useImageInsert(note?.id ?? null, (message) => toastRef.current.error(message));
 
@@ -72,40 +72,46 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
     }, SAVE_DELAY);
   }, [flushSave]);
 
+  // 编辑器按需懒加载，挂载可能稍晚于窗口出现：重试几次直到拿到句柄再聚焦
   const focusEditor = () => {
-    requestAnimationFrame(() => editorRef.current?.focus());
-  };
-
-  /** 窗口被呼出：空白便签复用，否则新建。可被重复调用，同一时刻只会有一次创建。 */
-  const prepareForShow = useCallback((): Promise<void> => {
-    if (preparingRef.current) return preparingRef.current;
-    const task = (async () => {
-      const current = noteRef.current;
-      if (current && isBlank(current) && !dirtyRef.current) {
-        setMode("edit");
-        focusEditor();
+    let tries = 0;
+    const attempt = () => {
+      if (editorRef.current) {
+        editorRef.current.focus();
         return;
       }
+      if (tries++ < 30) window.setTimeout(attempt, 50);
+    };
+    requestAnimationFrame(attempt);
+  };
+
+  /** 窗口挂载：在默认分组（未分组）新建一条便签并聚焦。可被重复调用，同一时刻只创建一次。 */
+  const createForWindow = useCallback((): Promise<void> => {
+    if (noteRef.current) return Promise.resolve();
+    if (creatingRef.current) return creatingRef.current;
+    const task = (async () => {
       try {
-        await flushSave();
+        // 不传分组：groupId = null，即默认的「未分组」
         const created = await createNote(QUICK_SOURCE);
-        noteRef.current = created;
-        setNote(created);
-        setMode("edit");
-        focusEditor();
+        if (!noteRef.current) {
+          noteRef.current = created;
+          setNote(created);
+          setMode("edit");
+          focusEditor();
+        }
       } catch (err) {
         toastRef.current.error(errorMessage(err));
       }
     })();
-    preparingRef.current = task;
+    creatingRef.current = task;
     void task.finally(() => {
-      if (preparingRef.current === task) preparingRef.current = null;
+      if (creatingRef.current === task) creatingRef.current = null;
     });
     return task;
-  }, [flushSave]);
+  }, []);
 
-  /** 窗口收起：保存；空便签直接删除。 */
-  const handleHidden = useCallback(async () => {
+  /** 保存并关闭本快捷便签窗口：空便签自动清理。 */
+  const closeWindow = useCallback(async () => {
     await flushSave();
     const current = noteRef.current;
     if (current && isBlank(current) && !dirtyRef.current) {
@@ -117,16 +123,17 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
       noteRef.current = null;
       setNote(null);
     }
+    await getCurrentWindow().destroy().catch(() => {});
   }, [flushSave]);
 
   // 首次挂载：新建便签并聚焦
   useEffect(() => {
-    void prepareForShow();
+    void createForWindow();
     // 仅挂载时执行一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 后端事件：窗口显示/隐藏、退出前落盘；卸载时保存
+  // 后端事件：新呼出时落盘（保持旧窗口在桌面）、关闭请求、退出前落盘；卸载时保存
   useEffect(() => {
     let offs: Array<() => void> = [];
     let cancelled = false;
@@ -134,13 +141,16 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
     window.addEventListener("sujian:flush", onFlush);
     void (async () => {
       try {
-        const shown = await listen("quick-window-shown", () => void prepareForShow());
-        const hidden = await listen("quick-window-hidden", () => void handleHidden());
+        const flushNotes = await listen("flush-notes", onFlush);
+        const myLabel = getCurrentWindow().label;
+        const closeRequested = await listen<string>("quick-close-requested", (event) => {
+          if (event.payload === myLabel) void closeWindow();
+        });
         if (cancelled) {
-          shown();
-          hidden();
+          flushNotes();
+          closeRequested();
         } else {
-          offs = [shown, hidden];
+          offs = [flushNotes, closeRequested];
         }
       } catch {
         // 忽略
@@ -152,9 +162,9 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
       window.removeEventListener("sujian:flush", onFlush);
       void flushSave();
     };
-  }, [prepareForShow, handleHidden, flushSave]);
+  }, [closeWindow, flushSave]);
 
-  // 其他窗口的变更：当前便签被删则重建；被外部保存且本地无未保存修改则同步
+  // 其他窗口的变更：当前便签被他处删除则关闭窗口；被外部保存且本地无未保存修改则同步
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
@@ -164,11 +174,11 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
           const current = noteRef.current;
           if (!current || event.payload.id !== current.id) return;
           if (event.payload.kind === "deleted") {
-            // 自己收起时清理空便签也会触发 deleted 事件，不能误判为"被他处删除"再新建
+            // 自己关闭时清理空便签也会触发 deleted 事件，不能误判为"被他处删除"
             if (event.payload.source === QUICK_SOURCE) return;
             noteRef.current = null;
             setNote(null);
-            void prepareForShow();
+            void getCurrentWindow().destroy().catch(() => {});
             return;
           }
           if (event.payload.source !== QUICK_SOURCE && !dirtyRef.current) {
@@ -192,7 +202,7 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
       cancelled = true;
       unlisten?.();
     };
-  }, [prepareForShow]);
+  }, []);
 
   const updateContent = (value: string) => {
     setNote((prev) => (prev ? { ...prev, content: value } : prev));
@@ -202,7 +212,16 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
 
   const insertSnippets = useCallback((snippets: string[]) => {
     if (snippets.length === 0 || !noteRef.current) return;
-    editorRef.current?.insertText(snippets.join("\n"));
+    setMode("edit");
+    let tries = 0;
+    const attempt = () => {
+      if (editorRef.current) {
+        editorRef.current.insertText(snippets.join("\n"));
+      } else if (tries++ < 30) {
+        window.setTimeout(attempt, 50);
+      }
+    };
+    requestAnimationFrame(attempt);
   }, []);
 
   // 原生拖放：拖入的图片文件拷贝进便签资源目录并插入链接（只在编辑态接收）
@@ -210,14 +229,14 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
     toastRef.current.error(message),
   );
 
-  const hideWindow = async () => {
-    await flushSave();
-    await hideQuickWindow().catch(() => {});
-  };
-
   const toggleMode = () => {
     void flushSave();
     setMode((m) => (m === "edit" ? "preview" : "edit"));
+  };
+
+  const openInBoard = async () => {
+    await flushSave();
+    await openBoardView(noteRef.current?.id).catch((err) => toastRef.current.error(errorMessage(err)));
   };
 
   return (
@@ -226,7 +245,7 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.preventDefault();
-          void hideWindow();
+          void closeWindow();
         }
       }}
     >
@@ -263,10 +282,19 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
           <IconImage size={16} />
         </button>
         <button
+          className="quick-tool-btn"
+          title="在脑图中打开（快捷到达脑图）"
+          aria-label="在脑图中打开"
+          disabled={!note}
+          onClick={() => void openInBoard()}
+        >
+          <IconBoard size={16} />
+        </button>
+        <button
           className="quick-tool-btn subtle"
-          title="收起 (Esc)"
-          aria-label="收起"
-          onClick={() => void hideWindow()}
+          title="保存并关闭 (Esc)"
+          aria-label="关闭"
+          onClick={() => void closeWindow()}
         >
           <IconClose size={15} />
         </button>
@@ -306,7 +334,7 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
 
       <div className="quick-footer">
         <span className="quick-hint">
-          {saveHint === "saved" ? "已自动保存" : "自动保存 · 空便签自动清理"}
+          {saveHint === "saved" ? "已自动保存 · 存入未分组" : "自动保存到未分组 · 可同时开多条"}
         </span>
         <span>{note ? countWords(note.content) : 0} 字</span>
       </div>

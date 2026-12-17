@@ -87,8 +87,9 @@ export function openTileWindowAt(noteId: string, x: number, y: number): Promise<
   return invoke("open_tile_window_at", { noteId, x, y });
 }
 
-export function hideQuickWindow(): Promise<void> {
-  return invoke("hide_quick_window");
+/** 显示主窗口并打开脑图：传入 noteId 时切到该便签所在分组并聚焦该便签。 */
+export function openBoardView(noteId?: string | null): Promise<void> {
+  return invoke("open_board_view", { noteId: noteId ?? null });
 }
 
 export function quitNow(): Promise<void> {

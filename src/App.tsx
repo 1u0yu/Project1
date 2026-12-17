@@ -10,7 +10,7 @@ function WindowRouter() {
   const app = useAppSettings();
   const label = getCurrentWindow().label;
 
-  if (label === "quick") return <QuickNote dataDir={app.dataDir} />;
+  if (label === "quick" || label.startsWith("quick-")) return <QuickNote dataDir={app.dataDir} />;
   // 迷你树磁贴 label 为 `tile-tree`，必须先于单便签磁贴的 `tile-<noteId>` 前缀判断
   if (label === "tile-tree") return <TreeTileNote dataDir={app.dataDir} />;
   if (label.startsWith("tile-")) return <TileNote noteId={label.slice(5)} dataDir={app.dataDir} />;
