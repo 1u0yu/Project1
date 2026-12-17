@@ -57,6 +57,15 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+### 打包分发给别人
+
+在 Windows 上直接执行 `npm run tauri build`，产物：
+
+- 安装包：`src-tauri/target/release/bundle/nsis/Sujian_0.1.0_x64-setup.exe`（NSIS，简体中文，按用户安装，无需管理员权限）
+- 免安装版：`src-tauri/target/release/sujian.exe`（与同目录的 `WebView2Loader.dll` 放在一起即可直接运行）
+
+把 `Sujian_0.1.0_x64-setup.exe` 发给对方双击安装即可；若对方系统没有 WebView2 运行时，安装包内置的引导程序会自动联网安装（`bundle.windows.webviewInstallMode = embedBootstrapper`）。安装包未签名，首次运行可能出现 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+
 ### 默认快捷键
 
 | 快捷键 | 作用 |

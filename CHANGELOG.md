@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- 打包分发：`tauri.conf.json` 增加 `bundle.windows.webviewInstallMode = embedBootstrapper`，NSIS 安装包自动检测并引导安装 WebView2；`output/` 下提供 `Sujian_0.1.0_x64-setup.exe` 安装包与 `Sujian-0.1.0-win-x64-portable.zip` 免安装版
+
 ### Fixed
 - 编辑模式没有滚动条：为 `.content-editor / .cm-editor-host` 补齐 flex 约束高度，`.cm-scroller` 正常滚动
 - 预览模式把便签里的段内换行全部折叠成了一整段：渲染前把段内单换行转为 Markdown 硬换行（空行、代码块、标题、表格、列表保持原样），磁贴预览同样生效
