@@ -200,3 +200,26 @@ Project_0/
    - `Settings` 新增可选 `dataDir`（settings.json 永远保存在默认应用数据目录，避免自引用）；`AppState` 的 `data_dir`/`store` 改为 `Mutex` 可在运行时切换。
    - 设置面板新增「存储位置」：显示当前路径（`notes_data_dir`）、「打开」按钮（`revealItemInDir`）、「更改…」目录选择框、「恢复默认目录」（`data_dir_default` 命令用于展示默认路径）。
    - `settings_set` 切换目录时：若目标是自定义目录先探测可写；`store::migrate_data_dir` 把当前目录的 notes/assets/tiles.json 复制到新目录（跳过 settings.json，拒绝把新目录选到当前目录内部）；成功后更新 `asset_protocol_scope` 并广播 `data-dir-changed`，各窗口重新加载。
+
+
+## 12. 迭代记录（2026-12-17）：脑图式自由组合
+
+按「数据层扩展 → 脑图画布与单编辑器核心 → 桌面迷你树联动与性能优化」三阶段实现：
+
+1. **数据层扩展**
+   - 新增 `src-tauri/src/board.rs`（纯逻辑可单测）：`Board { version, viewport, nodes: HashMap<noteId, BoardNode{x,y,parentId,collapsed,pinned}>, edges: Vec<BoardEdge{id,from,to}>, treeTile{rootId} }`，文件 `<数据目录>/board.json`（原子写入）；提供 `load_board / save_board / normalize_board / sanitize_board / remove_note_from_board / would_create_cycle / merge_nodes_in_board / default_position`（FNV-1a → 5×4 网格，与前端一致）。
+   - `store.rs` 新增 `merge_notes(source_id, target_id)`：合并标签、正文以 `---` 分隔追加并带上源标题，拷贝并重写源便签图片路径，删除源便签。
+   - `lib.rs`：`AppState.board: Mutex<Board>`；命令 `notes_merge`、`board_get`、`board_save`、`board_sanitize`、`board_set_collapsed`、`open_tree_tile`、`close_tree_tile`、`focus_note_in_board`；`notes_delete`/`notes_merge` 同步清理拓扑并广播 `board-changed`；切换数据目录时重新载入 board。
+   - 桌面单便签磁贴开关与节点 `pinned` 双向同步（`desktop.rs::set_node_pinned`）。
+2. **脑图画布与单编辑器核心**
+   - 主窗口标题栏中间新增「便签｜脑图」切换；`BoardWorkspaceLazy` 懒加载 `BoardWorkspace`（独立 chunk 约 24–28 KB / gzip ~9–10 KB）。
+   - `layout.ts`：默认坐标、子节点排序、可见性（折叠）、成环检测、tidy 树形重排（`layoutTrees` 保持根锚点 / `layoutForest` 全图整理）、视口裁剪、命中/重叠检测、贝塞尔路径（树边父底中→子顶中、自由边侧边中点）、边列表构建、节点同步。
+   - `EdgeLayer.tsx`：单张 SVG，viewBox 跟随可见世界矩形，`vector-effect: non-scaling-stroke`；拖动时经 ref 只更新与拖动节点关联的 path。
+   - `BoardCard.tsx`：`memo` 卡片，`transform: translate3d` 定位、`contain: layout paint style`；缩放 `< 0.6` 时不渲染正文/标签（LOD）。
+   - `BoardWorkspace.tsx`：拖卡片（含子树）用 pointer 事件直接改 DOM transform，松手时若与另一张卡片重叠则挂为其子节点并 `layoutTrees` 重排；自由连线把手、右键菜单、合并选择模式、删除确认、空白拖动平移、`Ctrl+滚轮` 缩放、`fitAll`、视口持久化（防抖 500ms，带回声抑制）。
+   - `EditorOverlay.tsx`：双击卡片时在卡片位置覆盖挂载唯一 `MarkdownEditor`；点击外部（document pointerdown 捕获）或 `Esc`、或焦点移出时保存并卸载；懒加载编辑器 focus 用轮询重试。
+   - `useBoardState.ts`：加载/与便签列表对齐/防抖 300ms 写盘/订阅 `board-changed` 后先落盘再重读；便签列表未加载完成前不做节点删除推断（`notesReady`）。
+3. **桌面迷你树磁贴与性能优化**
+   - `desktop.rs`：`open_tree_tile` 复用唯一 `tile-tree` 窗口（280×360，置顶、无边框、不占任务栏，bounds 存 tiles.json `"tree"` 键）；关闭时清空 `treeTile.rootId`；`handle_window_event` 处理 `tile-tree` 关闭。`App.tsx` 先把 `tile-tree` 路由到 `TreeTileNote`，再匹配 `tile-<noteId>`。
+   - `TreeTileNote.tsx`：树形列表（缩进引导线、折叠箭头、色条、桌面钉选标记），折叠调用 `board_set_collapsed` 只改单节点并写盘；监听 `board-changed`/`tree-tile-root-changed`/`notes-changed`；双击调用 `focus_note_in_board` 显示主窗口并广播 `tree-tile-focus-note`，主窗口切到脑图并居中该节点。
+   - 冒烟验证（Xvfb + release 二进制）：切脑图自动适配视口并持久化、双击卡片编辑失焦保存卸载、拖拽吸附 + 树形重排、右键菜单、钉为迷你树磁贴（窗口创建/折叠写回 board.json/双击定位主窗口）、合并卡片（正文/标签/图片/拓扑）全部通过。

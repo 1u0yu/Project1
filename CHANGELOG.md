@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Added
+- 脑图式自由组合（「便签｜脑图」双态）：
+  - 数据层：新增 `board.json` 拓扑索引（节点坐标、`parentId`、`collapsed`、自由连线 `edges`、`pinned`、视口），与便签正文存储解耦；新增命令 `notes_merge`、`board_get`、`board_save`、`board_sanitize`、`board_set_collapsed`、`open_tree_tile`、`close_tree_tile`、`focus_note_in_board`，广播 `board-changed` 事件；桌面单便签磁贴与 `pinned` 状态双向同步；删除/合并便签时自动清理拓扑
+  - 脑图画布（`src/features/board/`，懒加载独立 chunk）：平移/缩放、卡片 `translate3d` 定位 + 单张 SVG 贝塞尔连线（拖动时只重绘关联边）、视口裁剪、缩放 `< 60%` 时 LOD 降级、拖动卡片吸附为子节点并自动树形重排、折叠/展开、解除父子、自由连线（双击删除）、一键树形整理、卡片右键菜单、合并卡片
+  - 全局唯一编辑器覆盖层：双击卡片挂载 `MarkdownEditor`，点击外部或 `Esc` 保存并卸载
+  - 桌面迷你树磁贴（`tile-tree` 单窗口）：以可折叠树形列表展示分支，折叠态写回 `board.json` 并与主窗口双向同步；双击节点在主窗口脑图中定位；支持记忆位置大小
+- 后端单元测试 31 项（新增 `board` 模块与 `store::merge_notes` 用例）；前端单元测试 52 项（新增 `boardLayout.test.ts` 11 项）
+
 ### Changed
 - 编辑态改为即时预览编辑器（CodeMirror 6）：图片在未聚焦时直接渲染为「图片 + 路径」（Typora 式），光标移入后恢复原始 Markdown 编辑；编辑器与预览分别懒加载，主包体保持轻量
 - 快捷便签窗口工具栏重做：改为风格统一的图标按钮（预览/编辑、插入图片、收起），品牌标识与主窗口一致

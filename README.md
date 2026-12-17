@@ -1,6 +1,6 @@
 # 素笺 Sujian
 
-轻量、简洁、低占用的跨平台桌面便签工具。基于 Tauri 2 + React + TypeScript 构建，支持 Markdown 编辑与预览、插入图片、托盘与全局快捷键、磁贴置顶小窗、深色模式、标签搜索与 Markdown 导入导出。
+轻量、简洁、低占用的跨平台桌面便签工具。基于 Tauri 2 + React + TypeScript 构建，支持 Markdown 编辑与预览、插入图片、托盘与全局快捷键、磁贴置顶小窗、深色模式、标签搜索、Markdown 导入导出，以及「便签捕获 + 脑图整理」双态自由组合。
 
 ## 功能特点
 
@@ -13,6 +13,15 @@
 - **托盘**：关闭主窗口默认最小化到托盘（可在设置改为退出）
 - **深色模式**：浅色 / 深色 / 跟随系统
 - **导入导出**：导入 `.md` 自动拷贝同目录引用的图片；导出 `.md` 时把引用图片拷到 `<文件名>_assets/` 并重写链接
+- **脑图式自由组合**：主窗口标题栏中间可在「便签｜脑图」间切换；脑图模块按需懒加载（独立 chunk）
+  - 画布平移（拖空白 / 滚轮 / Shift+滚轮）与缩放（`Ctrl+滚轮` / 工具栏），视口位置持久化
+  - 卡片用 `transform: translate3d` 定位、连线由单张 SVG 贝塞尔曲线绘制；拖动时只重绘关联边，并有视口裁剪与缩放 `< 60%` 的 LOD 降级（只保留标题与色条）
+  - 把卡片拖到另一张卡片上松开 → 自动吸附为子节点并触发树形重排；卡片可折叠/展开、解除父子关系、一键树形整理
+  - 自由连线：拖卡片右侧「＋」把手到另一张卡片；双击连线删除
+  - 卡片右键菜单：编辑、折叠/展开、解除父子、钉为迷你树磁贴、钉到桌面磁贴、合并到另一张卡片（合并正文/标签/图片并整理拓扑）、删除
+  - 双击卡片弹出全局唯一的编辑器覆盖层（复用同一个 CodeMirror 实例），点击外部或 `Esc` 保存并立即卸载
+- **桌面迷你树磁贴**：全应用仅一个「分支磁贴」窗口（label `tile-tree`，不会为每张卡片开独立窗口），以可折叠树形列表展示某个分支；折叠态写回 `board.json` 并与主窗口脑图双向同步；双击节点在主窗口脑图中定位
+- **拓扑索引 `board.json`**：与便签正文分离，仅记录节点坐标、`parentId` 父子嵌套、`collapsed` 折叠态、自由连线 `edges`、`pinned` 桌面钉选（与桌面磁贴双向同步）和画布视口
 
 ## 快速开始
 
@@ -69,8 +78,9 @@ cargo fmt --check
 <数据目录>/
 ├── notes/<便签id>.json     每条便签一个文件（id、标题、正文、标签、置顶、时间戳）
 ├── assets/<便签id>/        该便签的图片（uuid 命名）
+├── board.json              脑图拓扑索引（节点坐标 / parentId / collapsed / edges / pinned / 视口）
 ├── settings.json           主题、快捷键、关闭到托盘
-└── tiles.json              磁贴窗口的位置与大小
+└── tiles.json              磁贴窗口的位置与大小（迷你树磁贴为 "tree" 键）
 ```
 
 Markdown 正文里的图片以相对路径引用：`![alt](assets/<便签id>/<文件>.png)`。
@@ -84,13 +94,14 @@ Project_0/
 ├── src/                       前端（React + TS）
 │   ├── main.tsx / App.tsx     入口；按窗口 label 挂载主窗口 / 快捷便签 / 磁贴
 │   ├── types.ts               与 Rust 端结构体对应的共享类型
-│   ├── pages/                 MainWindow、QuickNote、TileNote 三个窗口页面
+│   ├── pages/                 MainWindow、QuickNote、TileNote、TreeTileNote（迷你树磁贴）窗口页面
 │   ├── components/            Titlebar、NoteCard、SettingsPanel、Dialog、Toast、Icons
 │   ├── features/
 │   │   ├── notes/             Tauri 命令封装、工具函数、保存合并
 │   │   ├── images/            插入图片（选图/粘贴）、原生文件拖放
 │   │   ├── editor/            CodeMirror 6 即时预览编辑器（懒加载）
 │   │   ├── markdown/          预览渲染、图片路径解析
+│   │   ├── board/             脑图画布（懒加载）：layout 纯计算、BoardWorkspace、EdgeLayer、BoardCard、EditorOverlay、useBoardState、useViewport、api、types、board.css
 │   │   └── settings/          主题与设置
 │   └── styles/global.css      主题变量与全部样式（原生 CSS）
 ├── src-tauri/                 后端（Tauri 约定目录）
@@ -98,7 +109,8 @@ Project_0/
 │   ├── icons/                 应用图标
 │   └── src/
 │       ├── main.rs / lib.rs   入口、状态、命令注册
-│       ├── store.rs           便签/图片/导入导出存储（不依赖 Tauri，可单测）
+│       ├── store.rs           便签/图片/导入导出/合并存储（不依赖 Tauri，可单测）
+│       ├── board.rs           脑图拓扑索引 board.json 读写与清理/合并逻辑（不依赖 Tauri，可单测）
 │       ├── settings.rs        设置与磁贴布局持久化
 │       ├── shortcut.rs        全局快捷键字符串解析
 │       ├── desktop.rs         托盘、快捷键、各窗口创建与窗口事件
