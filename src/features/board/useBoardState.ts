@@ -14,8 +14,8 @@ export interface BoardStateApi {
   loaded: boolean;
   /** 以不可变方式更新 board；默认 300ms 防抖写盘，immediate 时立即写盘 */
   commit: (updater: (prev: Board) => Board, opts?: { immediate?: boolean }) => void;
-  /** 立即把未落盘的 board 写入后端，并等待完成 */
-  flush: () => Promise<void>;
+  /** 立即把未落盘的 board 写入后端，并等待完成；返回是否成功 */
+  flush: () => Promise<boolean>;
   /** 从后端重新读取 board（用于合并/数据目录切换等后端已改写的场景） */
   reload: () => Promise<void>;
 }
@@ -43,7 +43,7 @@ export function useBoardState(
   const saveTimerRef = useRef<number | null>(null);
   const dirtyRef = useRef(false);
   const loadedRef = useRef(false);
-  const pendingRef = useRef<Promise<void> | null>(null);
+  const pendingRef = useRef<Promise<unknown> | null>(null);
   const notesReadyRef = useRef(notesReady);
   notesReadyRef.current = notesReady;
 
@@ -54,12 +54,12 @@ export function useBoardState(
     }
   }, []);
 
-  const flush = useCallback(async (): Promise<void> => {
+  const flush = useCallback(async (): Promise<boolean> => {
     cancelTimer();
     const current = boardRef.current;
     if (!current || !dirtyRef.current) {
       if (pendingRef.current) await pendingRef.current;
-      return;
+      return !dirtyRef.current;
     }
     dirtyRef.current = false;
     const snapshot = current;
@@ -74,12 +74,13 @@ export function useBoardState(
       .catch((err) => {
         dirtyRef.current = true;
         onErrorRef.current(errorMessage(err));
+        return false;
       })
       .finally(() => {
         if (pendingRef.current === task) pendingRef.current = null;
       });
     pendingRef.current = task;
-    await task;
+    return (await task) !== false;
   }, [cancelTimer]);
 
   const scheduleSave = useCallback(() => {

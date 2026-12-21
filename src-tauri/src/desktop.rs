@@ -107,11 +107,15 @@ pub fn show_main_window(app: &AppHandle) {
 
 /// 请求退出：先通知前端刷新未保存内容，再兜底退出。
 pub fn request_quit(app: &AppHandle) {
-    let _ = app.emit("flush-and-quit", ());
     let handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1200));
-        handle.exit(0);
+    tauri::async_runtime::spawn(async move {
+        // 等待所有窗口确认保存完成（任一失败/超时都取消退出并回到主窗口，避免丢内容）
+        if crate::flush_all_windows(&handle).await {
+            handle.exit(0);
+        } else {
+            show_main_window(&handle);
+            let _ = handle.emit("quit-blocked", ());
+        }
     });
 }
 
@@ -477,19 +481,19 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             save_tile_bounds(window, &label);
             clear_tree_roots(app, None);
         }
-        WindowEvent::CloseRequested { .. } | WindowEvent::Moved(_) | WindowEvent::Resized(_)
-            if label.starts_with(TILE_PREFIX) =>
+        WindowEvent::CloseRequested { api, .. }
+            if label.starts_with(TILE_PREFIX) && label != TREE_TILE_LABEL =>
         {
-            if matches!(event, WindowEvent::CloseRequested { .. }) {
-                save_tile_bounds(window, &label);
-                if let Some(note_id) = label.strip_prefix(TILE_PREFIX) {
-                    if note_id != TREE_TILE_KEY {
-                        set_node_pinned(app, note_id, false);
-                    }
-                }
-            } else {
-                save_tile_bounds_throttled(window, &label);
+            save_tile_bounds(window, &label);
+            if let Some(note_id) = label.strip_prefix(TILE_PREFIX) {
+                set_node_pinned(app, note_id, false);
             }
+            // 先让前端保存未落盘内容并确认，再由前端 destroy；保存失败时窗口保持打开，不丢内容
+            api.prevent_close();
+            let _ = app.emit("tile-close-requested", label.clone());
+        }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) if label.starts_with(TILE_PREFIX) => {
+            save_tile_bounds_throttled(window, &label);
         }
         _ => {}
     }

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Note, NoteMeta, NotePatch, Settings } from "../../types";
+import type { Note, NoteMeta, NotePatch, Settings, TrashItem } from "../../types";
 
 /** 把 Tauri 命令返回的错误对象（{ code, message }）转成可直接展示的文本。 */
 export function errorMessage(error: unknown): string {
@@ -28,8 +28,17 @@ export function setNoteGroup(id: string, groupId: string | null, source: string)
   return invoke("notes_set_group", { id, groupId, source });
 }
 
-export function saveNote(id: string, patch: NotePatch, source: string): Promise<NoteMeta> {
-  return invoke("notes_save", { id, patch, source });
+/**
+ * 保存便签。传入 `expectedUpdatedAt` 时后端会做乐观并发校验：
+ * 若磁盘上的 updatedAt 已变化（其他窗口保存过），保存会以 code=conflict 失败而不是静默覆盖。
+ */
+export function saveNote(
+  id: string,
+  patch: NotePatch,
+  source: string,
+  expectedUpdatedAt?: number,
+): Promise<NoteMeta> {
+  return invoke("notes_save", { id, patch, source, expectedUpdatedAt: expectedUpdatedAt ?? null });
 }
 
 export function deleteNote(id: string, source: string): Promise<void> {
@@ -94,4 +103,24 @@ export function openBoardView(noteId?: string | null): Promise<void> {
 
 export function quitNow(): Promise<void> {
   return invoke("quit_now");
+}
+
+export interface DataHealth {
+  corruptFiles: string[];
+}
+
+export function getDataHealth(): Promise<DataHealth> {
+  return invoke("data_health");
+}
+
+export function listTrash(): Promise<TrashItem[]> {
+  return invoke("notes_trash_list");
+}
+
+export function restoreFromTrash(trashId: string): Promise<NoteMeta> {
+  return invoke("notes_trash_restore", { trashId });
+}
+
+export function emptyTrash(): Promise<void> {
+  return invoke("notes_trash_empty");
 }

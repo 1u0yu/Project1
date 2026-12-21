@@ -8,6 +8,8 @@ import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/Ma
 import { useImageInsert } from "../features/images/useImageInsert";
 import { useFileDrop } from "../features/images/useFileDrop";
 import { createNote, deleteNote, errorMessage, getNote, openBoardView, saveNote } from "../features/notes/api";
+import { createSerialSaver } from "../features/notes/saveQueue";
+import { registerFlushHandler } from "../features/settings/flushRegistry";
 import { countWords } from "../features/notes/noteUtils";
 import type { Note } from "../types";
 
@@ -38,6 +40,8 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
   const [saveHint, setSaveHint] = useState<"idle" | "saved">("idle");
   // 防重入：StrictMode 会重复执行挂载 effect，没有这个守卫时并发调用会各建一条便签。
   const creatingRef = useRef<Promise<void> | null>(null);
+  // 保存串行队列：定时保存与失焦/关闭/退出前的保存不会并发提交同一份草稿
+  const enqueueSaveRef = useRef(createSerialSaver());
 
   const insertImage = useImageInsert(note?.id ?? null, (message) => toastRef.current.error(message));
 
@@ -48,19 +52,39 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
     }
   };
 
-  const flushSave = useCallback(async () => {
+  /** 把当前未落盘内容保存完并返回是否成功；保存进行中又有新输入时会继续保存到最新内容。 */
+  const flushSave = useCallback(async (): Promise<boolean> => {
     clearTimer();
-    const current = noteRef.current;
-    if (!current || !dirtyRef.current) return;
-    dirtyRef.current = false;
-    try {
-      await saveNote(current.id, { content: current.content, title: current.title }, QUICK_SOURCE);
-      setSaveHint("saved");
-    } catch (err) {
-      dirtyRef.current = true;
-      toastRef.current.error(errorMessage(err));
-    }
+    return enqueueSaveRef.current(async () => {
+      while (dirtyRef.current) {
+        const current = noteRef.current;
+        if (!current) return true;
+        dirtyRef.current = false;
+        try {
+          const meta = await saveNote(
+            current.id,
+            { content: current.content, title: current.title },
+            QUICK_SOURCE,
+            current.updatedAt,
+          );
+          if (noteRef.current?.id === current.id) {
+            // 记录后端版本号，供下一次保存做乐观并发校验；保留保存期间可能发生的新编辑
+            noteRef.current = { ...noteRef.current, updatedAt: meta.updatedAt };
+            setNote((prev) => (prev && prev.id === current.id ? { ...prev, updatedAt: meta.updatedAt } : prev));
+          }
+          setSaveHint("saved");
+        } catch (err) {
+          dirtyRef.current = true;
+          toastRef.current.error(errorMessage(err));
+          return false;
+        }
+      }
+      return true;
+    });
   }, []);
+
+  // 退出 / 切换数据目录前，后端会请求所有窗口落盘并等待本窗口回执
+  useEffect(() => registerFlushHandler(flushSave), [flushSave]);
 
   const scheduleSave = useCallback(() => {
     dirtyRef.current = true;
@@ -112,7 +136,8 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
 
   /** 保存并关闭本快捷便签窗口：空便签自动清理。 */
   const closeWindow = useCallback(async () => {
-    await flushSave();
+    // 保存失败（磁盘错误 / 版本冲突）时不关闭窗口，保留用户输入
+    if (!(await flushSave())) return;
     const current = noteRef.current;
     if (current && isBlank(current) && !dirtyRef.current) {
       try {
@@ -146,11 +171,16 @@ export function QuickNote({ dataDir }: { dataDir?: string }) {
         const closeRequested = await listen<string>("quick-close-requested", (event) => {
           if (event.payload === myLabel) void closeWindow();
         });
+        const dirChanged = await listen("data-dir-changed", () => {
+          // 数据目录已切换：本窗口绑定的是旧目录里的便签，关闭以免把旧内容写进新目录
+          void getCurrentWindow().destroy().catch(() => {});
+        });
         if (cancelled) {
           flushNotes();
           closeRequested();
+          dirChanged();
         } else {
-          offs = [flushNotes, closeRequested];
+          offs = [flushNotes, closeRequested, dirChanged];
         }
       } catch {
         // 忽略

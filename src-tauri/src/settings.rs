@@ -1,6 +1,7 @@
 //! 应用设置与磁贴窗口布局的持久化（纯文件逻辑，不依赖 Tauri）。
 
 use crate::error::AppError;
+use crate::atomic::write_bytes_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -90,10 +91,7 @@ pub fn save_settings(data_dir: &Path, settings: &Settings) -> Result<Settings, A
 /// 写入临时文件后重命名，避免写到一半崩溃导致文件损坏。
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), AppError> {
     let text = serde_json::to_string_pretty(value)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_bytes_atomic(path, text.as_bytes())
 }
 
 /// 磁贴窗口的位置与大小（逻辑坐标，单位与前端 `outerPosition` / `innerSize` 一致）。

@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### Added
+- 回收站：删除便签时把便签 JSON 与图片目录整体移入 `trash/`；主窗口侧栏底部新增「回收站」，可逐条恢复（同 id 便签仍在时拒绝覆盖）或二次确认后清空；新增命令 `notes_trash_list / notes_trash_restore / notes_trash_empty`
+- 数据可靠性：
+  - 写盘改为「同目录唯一临时文件（进程号 + 序号）→ `sync_all` → rename 原子替换」，便签、图片、设置、分组、脑图、磁贴布局统一走 `atomic.rs::write_bytes_atomic`；失败自动清理临时文件，原文件保持原样
+  - 便签保存增加乐观并发校验：`notes_save` 接受可选 `expectedUpdatedAt`，与磁盘 `updatedAt` 不一致时返回 `code = "conflict"`，不静默覆盖其他窗口刚保存的内容；`updatedAt` 保证严格递增；主窗口/快捷便签/磁贴/脑图编辑覆盖层均携带版本号
+  - 保存串行化：主窗口、快捷便签、磁贴的定时保存与失焦/关闭/切换前保存排成串行队列，保存进行中产生的新编辑会继续保存到最新内容；保存失败保留未落盘标记并阻止关闭窗口、切换便签/分组、打开磁贴/导出/导入等操作
+  - 退出与切换数据目录握手：后端 `flush_all_windows` 向所有窗口发 `flush-request` 并等待 `flush_ack`（任一失败或 4 秒超时则取消）；退出现在等待确认保存成功后再退出，失败时取消退出并提示；切换数据目录在 `settings_set` 中先握手、迁移失败自动回滚；快捷便签/磁贴在数据目录切换后关闭，避免把旧内容写进新目录
+  - 磁贴关闭请求由后端拦截后先让前端保存，成功才销毁窗口（失败保持打开）；磁贴/快捷便签在未落盘状态收到关闭请求时不再直接关闭
+  - 损坏便签启动/切换目录时自动移入 `corrupt/<时间戳>-<文件名>`，并通过 `data_health` 命令告知前端提示用户；读取失败（如文件被占用）不误隔离
+  - 数据目录迁移改为 staging + 备份的可回滚流程：先完整复制到目标目录临时目录，再把被覆盖条目移入备份后逐个就位，任一步失败回滚；跳过 `settings.json`、`trash/`、`corrupt/` 与迁移临时目录；目标目录已有且源里没有的文件保留
+- 新增 `src/features/settings/flushRegistry.ts`（窗口落盘处理函数登记与 `flushAllWindows()`）、`src/features/notes/saveQueue.ts`（串行保存队列）及对应单测
+
 ### Changed
 - 打包分发：`tauri.conf.json` 增加 `bundle.windows.webviewInstallMode = embedBootstrapper`，NSIS 安装包自动检测并引导安装 WebView2；`output/` 下提供 `Sujian_0.1.0_x64-setup.exe` 安装包与 `Sujian-0.1.0-win-x64-portable.zip` 免安装版
 

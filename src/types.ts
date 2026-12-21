@@ -57,3 +57,12 @@ export interface NotesChangedPayload {
 
 export type ViewMode = "edit" | "preview";
 export type NavMode = "all" | "pinned";
+
+/** 回收站条目（来自后端 TrashItem）。 */
+export interface TrashItem {
+  trashId: string;
+  noteId: string;
+  title: string;
+  preview: string;
+  deletedAt: number;
+}

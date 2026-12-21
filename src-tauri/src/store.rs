@@ -10,17 +10,41 @@
 //! 本模块不依赖 Tauri（只用到 tauri::AppError 同构的错误类型），可用 `cargo test` 直接测试。
 
 use crate::error::AppError;
+use crate::atomic::write_bytes_atomic;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 pub const NOTES_DIR: &str = "notes";
 pub const ASSETS_DIR: &str = "assets";
+pub const TRASH_DIR: &str = "trash";
+pub const CORRUPT_DIR: &str = "corrupt";
 const PREVIEW_LIMIT: usize = 120;
 
-/// 把数据目录从 `from` 复制到 `to`（notes、assets、tiles.json 等），
-/// 跳过 settings.json —— 设置文件始终保存在默认应用数据目录，避免指向自身。
+/// 便签写操作的全局串行锁：把「读-改-写」整段串行化，避免多个窗口同时保存时后写覆盖先写。
+static WRITE_GUARD: Mutex<()> = Mutex::new(());
+
+/// 取得便签写操作的全局锁（锁中毒时恢复，而不是让后续所有保存都失败）。
+pub(crate) fn lock_writes() -> MutexGuard<'static, ()> {
+    WRITE_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 迁移时不应带到新目录的条目：设置文件、回收站、损坏隔离区，以及迁移自身的临时目录。
+fn is_internal_entry(name: &str) -> bool {
+    name == crate::settings::SETTINGS_FILE
+        || name == TRASH_DIR
+        || name == CORRUPT_DIR
+        || name.starts_with(".sujian-migration-")
+        || name.starts_with(".sujian-backup-")
+}
+
+/// 把数据目录从 `from` 迁移到 `to`（notes、assets、board、groups 等），并尽量做到中断安全：
+/// 1. 先把源目录内容完整复制到目标目录下的临时 staging 目录（跳过 settings.json / trash / corrupt）；
+/// 2. 再把目标目录已有的同名条目改名移入备份目录，然后用 rename 把 staging 条目逐个就位；
+/// 3. 任一步失败则把已就位的条目移走、把备份条目还原，最后清理 staging，不留下半迁移状态；
+/// 4. 全部成功后删除 staging 与备份。
 pub fn migrate_data_dir(from: &Path, to: &Path) -> Result<(), AppError> {
     if from == to {
         return Ok(());
@@ -35,20 +59,135 @@ pub fn migrate_data_dir(from: &Path, to: &Path) -> Result<(), AppError> {
     let Ok(entries) = fs::read_dir(from) else {
         return Ok(());
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == crate::settings::SETTINGS_FILE {
-            continue;
+    let token = Uuid::new_v4().simple().to_string();
+    let staging = to.join(format!(".sujian-migration-{token}"));
+    let backup = to.join(format!(".sujian-backup-{token}"));
+
+    // 第 1 步：完整复制到 staging。失败时目标目录不受任何影响。
+    let staged: Vec<String> = (|| -> Result<Vec<String>, AppError> {
+        fs::create_dir_all(&staging)?;
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if is_internal_entry(&name.to_string_lossy()) {
+                continue;
+            }
+            let src = entry.path();
+            let dst = staging.join(&name);
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                copy_dir_recursive(&src, &dst)?;
+            } else if file_type.is_file() {
+                fs::copy(&src, &dst)?;
+            } else {
+                continue;
+            }
+            names.push(name.to_string_lossy().into_owned());
         }
-        let src = entry.path();
-        let dst = to.join(&name);
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_dir_recursive(&src, &dst)?;
-        } else if file_type.is_file() {
-            fs::copy(&src, &dst)?;
+        Ok(names)
+    })()
+    .inspect_err(|_| {
+        let _ = fs::remove_dir_all(&staging);
+    })?;
+
+    if staged.is_empty() {
+        let _ = fs::remove_dir_all(&staging);
+        return Ok(());
+    }
+
+    // 第 2 步：把 staging 逐项合并进目标目录。同名文件先移入备份再替换；
+    // 两侧都是目录时递归合并，目标目录里独有的文件原地保留，不随整目录替换丢失。
+    fs::create_dir_all(&backup)?;
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let mut backed_up: Vec<PathBuf> = Vec::new();
+    let mut failure: Option<AppError> = None;
+    for name in &staged {
+        if let Err(err) = merge_stage_into_target(
+            &staging,
+            to,
+            &backup,
+            Path::new(name),
+            &mut placed,
+            &mut backed_up,
+        ) {
+            failure = Some(err);
+            break;
         }
     }
+
+    if let Some(err) = failure {
+        // 回滚：先撤下已就位的条目，再还原备份；尽力而为，最后把原始错误返回。
+        for rel in placed.iter().rev() {
+            let dst = to.join(rel);
+            if dst.is_dir() {
+                let _ = fs::remove_dir_all(&dst);
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+        for rel in backed_up.iter().rev() {
+            let dst = to.join(rel);
+            if let Some(parent) = dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::rename(backup.join(rel), dst);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir_all(&backup);
+        return Err(err);
+    }
+
+    // 第 3 步：成功，清理 staging 与备份。
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+/// 把 `staging/<rel>` 合并进 `target/<rel>`：
+/// - 两侧都是目录：逐个子项递归合并（目标独有的文件保留）；
+/// - 否则若目标已有同名条目：先改名移入 `backup/<rel>`，再把 staging 条目 rename 就位；
+/// - 已就位与已备份的相对路径分别记入 `placed` / `backed_up`，失败时供上层逆序回滚。
+fn merge_stage_into_target(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+    rel: &Path,
+    placed: &mut Vec<PathBuf>,
+    backed_up: &mut Vec<PathBuf>,
+) -> Result<(), AppError> {
+    let staged_path = staging.join(rel);
+    let dst = target.join(rel);
+    let staged_is_dir = fs::metadata(&staged_path)?.is_dir();
+    if staged_is_dir && dst.is_dir() {
+        let mut children: Vec<std::ffi::OsString> = Vec::new();
+        for entry in fs::read_dir(&staged_path)?.flatten() {
+            children.push(entry.file_name());
+        }
+        for child in children {
+            merge_stage_into_target(
+                staging,
+                target,
+                backup,
+                &rel.join(child),
+                placed,
+                backed_up,
+            )?;
+        }
+        return Ok(());
+    }
+    if dst.exists() {
+        let backup_path = backup.join(rel);
+        if let Some(parent) = backup_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&dst, &backup_path)?;
+        backed_up.push(rel.to_path_buf());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&staged_path, &dst)?;
+    placed.push(rel.to_path_buf());
     Ok(())
 }
 
@@ -139,6 +278,17 @@ pub struct NotePatch {
     pub content: Option<String>,
     pub tags: Option<Vec<String>>,
     pub pinned: Option<bool>,
+}
+
+/// 回收站条目（列表展示用）。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashItem {
+    pub trash_id: String,
+    pub note_id: String,
+    pub title: String,
+    pub preview: String,
+    pub deleted_at: i64,
 }
 
 pub fn now_ms() -> i64 {
@@ -381,6 +531,7 @@ impl NoteStore {
 
     /// 在指定分组下新建空白便签；`group_id` 为 None 表示未分组。
     pub fn create_in_group(&self, group_id: Option<&str>) -> Result<Note, AppError> {
+        let _guard = lock_writes();
         fs::create_dir_all(self.notes_dir())?;
         let mut note = Note::new();
         note.group_id = group_id.map(str::to_string);
@@ -390,6 +541,7 @@ impl NoteStore {
 
     /// 修改单条便签的所属分组；`group_id` 为 None 表示移出分组（未分组）。
     pub fn set_note_group(&self, id: &str, group_id: Option<&str>) -> Result<NoteMeta, AppError> {
+        let _guard = lock_writes();
         let mut note = self.get(id)?;
         note.group_id = group_id.map(str::to_string);
         write_note_file(&self.note_path(id), &note)?;
@@ -398,6 +550,7 @@ impl NoteStore {
 
     /// 把一组便签改挂到指定分组（None 表示移出分组）。删除分组时调用。
     pub fn set_group_for_notes(&self, ids: &[String], group_id: Option<&str>) -> Result<(), AppError> {
+        let _guard = lock_writes();
         for id in ids {
             let Ok(mut note) = self.get(id) else {
                 continue;
@@ -412,7 +565,28 @@ impl NoteStore {
     }
 
     pub fn save(&self, id: &str, patch: NotePatch) -> Result<NoteMeta, AppError> {
+        self.save_if_unchanged(id, patch, None)
+    }
+
+    /// 带乐观并发校验的保存：`expected_updated_at` 与磁盘上的 `updatedAt` 不一致时拒绝写入，
+    /// 避免一个窗口用旧草稿静默覆盖另一个窗口刚保存的内容（返回 code = "conflict"）。
+    /// `updatedAt` 保证严格递增（即使两次保存落在同一毫秒）。
+    pub fn save_if_unchanged(
+        &self,
+        id: &str,
+        patch: NotePatch,
+        expected_updated_at: Option<i64>,
+    ) -> Result<NoteMeta, AppError> {
+        let _guard = lock_writes();
         let mut note = self.get(id)?;
+        if let Some(expected) = expected_updated_at {
+            if note.updated_at != expected {
+                return Err(AppError::new(
+                    "conflict",
+                    "该便签已在其他窗口被修改，本次保存已取消；你当前窗口里的内容仍然保留，请先复制修改再重新打开该便签。",
+                ));
+            }
+        }
         if let Some(title) = patch.title {
             note.title = title;
         }
@@ -426,7 +600,7 @@ impl NoteStore {
             note.pinned = pinned;
         }
 
-        note.updated_at = now_ms();
+        note.updated_at = now_ms().max(note.updated_at + 1);
         write_note_file(&self.note_path(id), &note)?;
         Ok(note.meta())
     }
@@ -435,6 +609,7 @@ impl NoteStore {
     /// 标签取并集，source 引用的图片复制到 target 的 assets 目录并重写链接，最后删除 source。
     /// 返回更新后的 target 元数据。
     pub fn merge_notes(&self, source_id: &str, target_id: &str) -> Result<NoteMeta, AppError> {
+        let _guard = lock_writes();
         if source_id == target_id {
             return Err(AppError::new("merge", "不能把便签合并到它自己"));
         }
@@ -463,9 +638,10 @@ impl NoteStore {
         } else {
             target.content = format!("{}\n\n---\n\n{merged_part}", target.content.trim_end());
         }
-        target.updated_at = now_ms();
+        target.updated_at = now_ms().max(target.updated_at + 1);
         write_note_file(&self.note_path(target_id), &target)?;
-        self.delete(source_id)?;
+        // 合并是「把 source 的内容并入 target」，source 不进入回收站，避免产生重复内容。
+        self.delete_locked(source_id, false)?;
         Ok(target.meta())
     }
 
@@ -515,9 +691,19 @@ impl NoteStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), AppError> {
+        let _guard = lock_writes();
+        self.delete_locked(id, true)
+    }
+
+    /// 删除便签。`to_trash = true` 时把便签 JSON 与图片目录整体移入 `trash/<时间戳>-<短id>/`，
+    /// 可在回收站里恢复；`false` 表示物理删除（用于合并后移除 source）。
+    fn delete_locked(&self, id: &str, to_trash: bool) -> Result<(), AppError> {
         let path = self.note_path(id);
         if !path.exists() {
             return Err(AppError::not_found(id));
+        }
+        if to_trash {
+            return self.move_to_trash(id, &path);
         }
         fs::remove_file(path)?;
         let assets = self.note_assets_dir(id);
@@ -527,8 +713,160 @@ impl NoteStore {
         Ok(())
     }
 
+    fn trash_dir(&self) -> PathBuf {
+        self.data_dir.join(TRASH_DIR)
+    }
+
+    fn move_to_trash(&self, id: &str, note_path: &Path) -> Result<(), AppError> {
+        let trash = self.trash_dir();
+        fs::create_dir_all(&trash)?;
+        let token = Uuid::new_v4().simple().to_string();
+        let entry = trash.join(format!("{}-{}", now_ms(), &token[..8]));
+        fs::create_dir_all(&entry)?;
+        if let Err(err) = fs::rename(note_path, entry.join("note.json")) {
+            let _ = fs::remove_dir_all(&entry);
+            return Err(err.into());
+        }
+        let assets = self.note_assets_dir(id);
+        if assets.exists() {
+            if let Err(err) = fs::rename(&assets, entry.join("assets")) {
+                // 图片移入失败：把便签文件放回原位，避免便签与图片被拆到两处。
+                let _ = fs::rename(entry.join("note.json"), note_path);
+                let _ = fs::remove_dir_all(&entry);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// 回收站条目（按删除时间倒序）。
+    pub fn trash_list(&self) -> Result<Vec<TrashItem>, AppError> {
+        let dir = self.trash_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Ok(Vec::new());
+        };
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(note) = read_note_file(&path.join("note.json")) else {
+                continue;
+            };
+            let trash_id = entry.file_name().to_string_lossy().to_string();
+            let deleted_at = trash_id
+                .split('-')
+                .next()
+                .and_then(|part| part.parse::<i64>().ok())
+                .unwrap_or(0);
+            items.push(TrashItem {
+                trash_id,
+                note_id: note.id.clone(),
+                title: note.title.clone(),
+                preview: make_preview(&note.content),
+                deleted_at,
+            });
+        }
+        items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        Ok(items)
+    }
+
+    /// 从回收站恢复一条便签（保留原 id 与图片）；同名便签仍然存在时拒绝恢复，避免覆盖。
+    pub fn trash_restore(&self, trash_id: &str) -> Result<NoteMeta, AppError> {
+        let _guard = lock_writes();
+        let valid = !trash_id.is_empty()
+            && trash_id.len() <= 128
+            && trash_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            return Err(AppError::new("trash", "无效的回收站条目"));
+        }
+        let entry = self.trash_dir().join(trash_id);
+        let note_path = entry.join("note.json");
+        let note = read_note_file(&note_path)
+            .ok_or_else(|| AppError::new("trash", "回收站条目不存在或已损坏"))?;
+        let target = self.note_path(&note.id);
+        if target.exists() {
+            return Err(AppError::new(
+                "trash",
+                "同名便签仍然存在，无法恢复；请先删除或重命名当前便签。",
+            ));
+        }
+        let assets_src = entry.join("assets");
+        let assets_dst = self.note_assets_dir(&note.id);
+        if assets_src.exists() && assets_dst.exists() {
+            return Err(AppError::new(
+                "trash",
+                "该便签的同名图片目录仍然存在，无法恢复。",
+            ));
+        }
+        fs::create_dir_all(self.notes_dir())?;
+        fs::rename(&note_path, &target)?;
+        if assets_src.exists() {
+            if let Err(err) = (|| -> std::io::Result<()> {
+                fs::create_dir_all(self.assets_dir())?;
+                fs::rename(&assets_src, &assets_dst)
+            })() {
+                let _ = fs::rename(&target, &note_path);
+                return Err(err.into());
+            }
+        }
+        let _ = fs::remove_dir(&entry);
+        Ok(note.meta())
+    }
+
+    /// 清空回收站（物理删除）。
+    pub fn trash_empty(&self) -> Result<(), AppError> {
+        let _guard = lock_writes();
+        let dir = self.trash_dir();
+        if dir.exists() {
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    /// 扫描 notes 目录：把无法解析的 JSON 文件移入 `corrupt/<时间戳>-<原文件名>` 隔离，
+    /// 返回被隔离的文件名。只处理「内容存在但解析失败」的文件，读取失败（如临时占用）不动它。
+    pub fn quarantine_corrupt(&self) -> Vec<String> {
+        let _guard = lock_writes();
+        let dir = self.notes_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let corrupt = self.data_dir.join(CORRUPT_DIR);
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if serde_json::from_str::<Note>(&text).is_ok() {
+                continue;
+            }
+            if fs::create_dir_all(&corrupt).is_err() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let target = corrupt.join(format!("{}-{}", now_ms(), file_name));
+            if fs::rename(&path, &target).is_ok() {
+                names.push(file_name);
+            }
+        }
+        names
+    }
+
     /// 保存图片字节到 `assets/<note-id>/<uuid>.<ext>`，返回 Markdown 可用的相对路径。
     pub fn save_image_bytes(&self, note_id: &str, bytes: &[u8], ext: &str) -> Result<String, AppError> {
+        let _guard = lock_writes();
+        self.save_image_bytes_locked(note_id, bytes, ext)
+    }
+
+    fn save_image_bytes_locked(&self, note_id: &str, bytes: &[u8], ext: &str) -> Result<String, AppError> {
         let ext = normalize_image_ext(ext).ok_or_else(|| AppError::new("image", "不支持的图片格式"))?;
         if bytes.is_empty() {
             return Err(AppError::new("image", "图片内容为空"));
@@ -540,12 +878,17 @@ impl NoteStore {
             return Err(AppError::not_found(note_id));
         }
         let file_name = format!("{}.{}", Uuid::new_v4(), ext);
-        fs::write(dir.join(&file_name), bytes)?;
+        write_bytes_atomic(&dir.join(&file_name), bytes)?;
         Ok(format!("{}/{}/{}", ASSETS_DIR, safe_id(note_id), file_name))
     }
 
     /// 从本地路径拷贝图片（拖入文件、本地选图、导入 Markdown 时使用）。
     pub fn import_image(&self, note_id: &str, source: &Path) -> Result<String, AppError> {
+        let _guard = lock_writes();
+        self.import_image_locked(note_id, source)
+    }
+
+    fn import_image_locked(&self, note_id: &str, source: &Path) -> Result<String, AppError> {
         if !self.note_path(note_id).exists() {
             return Err(AppError::not_found(note_id));
         }
@@ -555,12 +898,13 @@ impl NoteStore {
             .and_then(normalize_image_ext)
             .ok_or_else(|| AppError::new("image", "不支持的图片格式"))?;
         let bytes = fs::read(source)?;
-        self.save_image_bytes(note_id, &bytes, &ext)
+        self.save_image_bytes_locked(note_id, &bytes, &ext)
     }
 
     /// 导入 `.md` 文件为一条新便签：正文原样保存；若同目录存在相对路径引用的图片，
     /// 一并拷贝到该便签的 assets 目录并重写链接。
     pub fn import_markdown(&self, source: &Path) -> Result<Note, AppError> {
+        let _guard = lock_writes();
         let text = fs::read_to_string(source)
             .map_err(|e| AppError::new("io", format!("无法读取文件：{e}")))?;
         fs::create_dir_all(self.notes_dir())?;
@@ -616,7 +960,7 @@ impl NoteStore {
                 && !src_part.starts_with("assets/");
             let new_src = if is_local && !src_part.is_empty() {
                 let candidate = base_dir.join(src_part);
-                match self.import_image(note_id, &candidate) {
+                match self.import_image_locked(note_id, &candidate) {
                     Ok(rel) => Some(rel),
                     Err(_) => None,
                 }
@@ -746,14 +1090,8 @@ fn read_note_file(path: &Path) -> Option<Note> {
 }
 
 fn write_note_file(path: &Path, note: &Note) -> Result<(), AppError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(note)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_bytes_atomic(path, text.as_bytes())
 }
 
 fn normalize_tags(tags: Vec<String>) -> Vec<String> {
@@ -1168,5 +1506,219 @@ mod tests {
         assert!(merged.content.contains("only source"));
         assert!(!merged.content.contains("---"));
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn stale_expected_version_is_rejected_without_overwriting() {
+        let (store, dir) = temp_store("conflict");
+        let note = store.create().unwrap();
+        let first = store
+            .save_if_unchanged(
+                &note.id,
+                NotePatch {
+                    content: Some("窗口 A 的修改".into()),
+                    ..Default::default()
+                },
+                Some(note.updated_at),
+            )
+            .unwrap();
+        assert!(first.updated_at > note.updated_at, "updatedAt must strictly increase");
+
+        // 窗口 B 仍拿着旧版本号 → 拒绝保存，磁盘内容保持窗口 A 的版本
+        let err = store
+            .save_if_unchanged(
+                &note.id,
+                NotePatch {
+                    content: Some("窗口 B 用旧草稿覆盖".into()),
+                    ..Default::default()
+                },
+                Some(note.updated_at),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "conflict");
+        assert_eq!(store.get(&note.id).unwrap().content, "窗口 A 的修改");
+
+        // 带着最新版本号（窗口 B 重新打开后）可以正常保存，且同毫秒内连续保存也严格递增
+        let second = store
+            .save_if_unchanged(
+                &note.id,
+                NotePatch {
+                    content: Some("窗口 B 重新打开后的修改".into()),
+                    ..Default::default()
+                },
+                Some(first.updated_at),
+            )
+            .unwrap();
+        assert!(second.updated_at > first.updated_at);
+        assert_eq!(store.get(&note.id).unwrap().content, "窗口 B 重新打开后的修改");
+
+        // 不传版本号（兼容旧调用）仍可直接保存
+        store
+            .save(
+                &note.id,
+                NotePatch {
+                    content: Some("无版本校验".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.get(&note.id).unwrap().content, "无版本校验");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn delete_moves_note_and_assets_to_trash_and_can_be_restored() {
+        let (store, dir) = temp_store("trash");
+        let note = store.create().unwrap();
+        store
+            .save(
+                &note.id,
+                NotePatch {
+                    title: Some("要删除的便签".into()),
+                    content: Some("带图片的正文".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rel = store.save_image_bytes(&note.id, &[1, 2, 3, 4], "png").unwrap();
+        let image_path = dir.join(&rel);
+        assert!(image_path.exists());
+
+        store.delete(&note.id).unwrap();
+        assert!(store.get(&note.id).is_err());
+        assert!(!image_path.exists(), "assets moved into trash together with the note");
+        let items = store.trash_list().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].note_id, note.id);
+        assert_eq!(items[0].title, "要删除的便签");
+        assert!(items[0].deleted_at > 0);
+
+        // 同名便签存在时拒绝恢复，避免覆盖
+        write_note_file(&store.note_path(&note.id), &note).unwrap();
+        let err = store.trash_restore(&items[0].trash_id).unwrap_err();
+        assert_eq!(err.code, "trash");
+        fs::remove_file(store.note_path(&note.id)).unwrap();
+
+        let meta = store.trash_restore(&items[0].trash_id).unwrap();
+        assert_eq!(meta.title, "要删除的便签");
+        assert!(store.trash_list().unwrap().is_empty());
+        let restored = store.get(&note.id).unwrap();
+        assert_eq!(restored.content, "带图片的正文");
+        assert!(dir.join(&rel).exists(), "image restored under the same relative path");
+
+        // 合并删除的 source 不进入回收站
+        let a = store.create().unwrap();
+        let b = store.create().unwrap();
+        store.merge_notes(&a.id, &b.id).unwrap();
+        assert!(store.trash_list().unwrap().is_empty());
+
+        // 回收站可清空
+        let c = store.create().unwrap();
+        store.delete(&c.id).unwrap();
+        assert_eq!(store.trash_list().unwrap().len(), 1);
+        store.trash_empty().unwrap();
+        assert!(store.trash_list().unwrap().is_empty());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn corrupt_note_files_are_quarantined_not_silently_hidden() {
+        let (store, dir) = temp_store("corrupt");
+        let good = store.create().unwrap();
+        let notes = store.notes_dir();
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("broken.json"), "{ not json").unwrap();
+        fs::write(notes.join("truncated.json"), r#"{"id":"x""#).unwrap();
+        // 列表读取时会跳过损坏文件，但仍应有一个正常便签
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        let mut quarantined = store.quarantine_corrupt();
+        quarantined.sort();
+        assert_eq!(quarantined, vec!["broken.json".to_string(), "truncated.json".to_string()]);
+        assert!(!notes.join("broken.json").exists());
+        assert!(!notes.join("truncated.json").exists());
+        assert!(store.notes_dir().join(format!("{}.json", good.id)).exists());
+        let corrupt_count = fs::read_dir(dir.join(CORRUPT_DIR)).unwrap().count();
+        assert_eq!(corrupt_count, 2);
+        assert_eq!(store.list().unwrap().len(), 1);
+        // 再次扫描不会重复隔离
+        assert!(store.quarantine_corrupt().is_empty());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn migration_merges_without_clobbering_unrelated_target_files() {
+        let (store, from) = temp_store("migrate-src");
+        let note = store.create().unwrap();
+        store
+            .save(
+                &note.id,
+                NotePatch {
+                    title: Some("新目录里的内容".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rel = store.save_image_bytes(&note.id, &[9, 9], "png").unwrap();
+        fs::create_dir_all(from.join(crate::board::BOARDS_DIR)).unwrap();
+        fs::write(from.join(crate::board::BOARDS_DIR).join("g1.json"), "src-board").unwrap();
+        fs::create_dir_all(from.join(TRASH_DIR)).unwrap();
+        fs::write(from.join(TRASH_DIR).join("old"), "trash").unwrap();
+        fs::create_dir_all(from.join(CORRUPT_DIR)).unwrap();
+        fs::write(from.join(CORRUPT_DIR).join("old"), "corrupt").unwrap();
+        fs::write(from.join(crate::settings::SETTINGS_FILE), r#"{"source":true}"#).unwrap();
+
+        let to = from.join("..").join(format!("sujian-migrate-dst-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(to.join("notes")).unwrap();
+        fs::write(to.join("notes").join(format!("{}.json", note.id)), "旧目录里的旧版本").unwrap();
+        fs::write(to.join("notes").join("target-only.json"), "只存在于目标目录").unwrap();
+        fs::write(to.join(crate::settings::SETTINGS_FILE), r#"{"target":true}"#).unwrap();
+        fs::create_dir_all(to.join(crate::board::BOARDS_DIR)).unwrap();
+        fs::write(to.join(crate::board::BOARDS_DIR).join("keep.json"), "target-board").unwrap();
+
+        migrate_data_dir(&from, &to).unwrap();
+
+        // 源里有同名便签 → 目标旧版本被替换成源版本；源里没有的目标文件保留
+        assert!(store.get(&note.id).is_ok());
+        let migrated: Note = serde_json::from_str(
+            &fs::read_to_string(to.join("notes").join(format!("{}.json", note.id))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrated.title, "新目录里的内容");
+        assert!(to.join("notes").join("target-only.json").exists());
+        assert!(to.join(&rel).exists());
+        assert_eq!(
+            fs::read_to_string(to.join(crate::board::BOARDS_DIR).join("g1.json")).unwrap(),
+            "src-board"
+        );
+        assert!(to.join(crate::board::BOARDS_DIR).join("keep.json").exists());
+        // settings.json 由各自位置管理，迁移不覆盖目标设置
+        assert_eq!(
+            fs::read_to_string(to.join(crate::settings::SETTINGS_FILE)).unwrap(),
+            r#"{"target":true}"#
+        );
+        // 回收站 / 损坏隔离区 / 临时目录不随迁移复制
+        assert!(!to.join(TRASH_DIR).exists());
+        assert!(!to.join(CORRUPT_DIR).exists());
+        let leftovers: Vec<_> = fs::read_dir(&to)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".sujian-"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected leftover dirs: {leftovers:?}");
+        // 源目录保持不变
+        assert!(from.join(TRASH_DIR).exists());
+        fs::remove_dir_all(&to).ok();
+        fs::remove_dir_all(&from).ok();
+    }
+
+    #[test]
+    fn migration_rejects_target_inside_source() {
+        let (_store, from) = temp_store("migrate-nested");
+        let nested = from.join("inner");
+        let err = migrate_data_dir(&from, &nested).unwrap_err();
+        assert_eq!(err.code, "dataDir");
+        fs::remove_dir_all(&from).ok();
     }
 }

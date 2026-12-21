@@ -101,7 +101,12 @@ export function EditorOverlay(props: EditorOverlayProps) {
     const dirty = nextTitle !== current.title || nextContent !== current.content;
     try {
       if (dirty) {
-        const meta = await saveNote(noteId, { title: nextTitle, content: nextContent }, BOARD_SOURCE);
+        const meta = await saveNote(
+          noteId,
+          { title: nextTitle, content: nextContent },
+          BOARD_SOURCE,
+          current.updatedAt,
+        );
         onSavedRef.current(meta);
       }
     } catch (err) {

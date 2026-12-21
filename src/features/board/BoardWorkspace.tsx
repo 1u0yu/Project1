@@ -12,6 +12,7 @@ import {
   IconPlus,
 } from "../../components/Icons";
 import { deleteNote, errorMessage, openTileWindow, openTileWindowAt } from "../notes/api";
+import { registerFlushHandler } from "../settings/flushRegistry";
 import { displayTitle } from "../notes/noteUtils";
 import { BoardCard } from "./BoardCard";
 import { EdgeLayer, type EdgeLayerHandle } from "./EdgeLayer";
@@ -111,6 +112,9 @@ export default function BoardWorkspace(props: BoardWorkspaceProps) {
   const { board, loaded, commit, flush, reload } = useBoardState(notes, notesReady, group, (message) => callbacksRef.current.onError(message));
   const boardRef = useRef(board);
   boardRef.current = board;
+
+  // 退出 / 切换数据目录前，后端会请求所有窗口落盘并等待本窗口回执（脑图拓扑的未落盘改动也参与）
+  useEffect(() => registerFlushHandler(flush), [flush]);
 
   // 记录「最近一次由本组件写入/同步的 board.viewport」，用于区分外部改写（桌面磁贴/切换目录）与自己的保存回声
   const persistedViewportRef = useRef(INITIAL_VIEWPORT);

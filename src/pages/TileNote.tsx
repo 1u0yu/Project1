@@ -7,6 +7,8 @@ import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/Ma
 import { useImageInsert } from "../features/images/useImageInsert";
 import { useFileDrop } from "../features/images/useFileDrop";
 import { errorMessage, getNote, openBoardView, saveNote } from "../features/notes/api";
+import { createSerialSaver } from "../features/notes/saveQueue";
+import { registerFlushHandler } from "../features/settings/flushRegistry";
 import { displayTitle } from "../features/notes/noteUtils";
 import { IconBoard, IconClose, IconEdit, IconEye, IconImage, IconPinned } from "../components/Icons";
 import type { Note } from "../types";
@@ -30,6 +32,7 @@ export function TileNote({ noteId, dataDir }: { noteId: string; dataDir?: string
   const dirtyRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const editorRef = useRef<MarkdownEditorHandle>(null);
+  const enqueueSaveRef = useRef(createSerialSaver());
 
   const insertImage = useImageInsert(noteId, (message) => toastRef.current.error(message));
 
@@ -53,18 +56,38 @@ export function TileNote({ noteId, dataDir }: { noteId: string; dataDir?: string
     }
   }, [noteId]);
 
-  const flushSave = useCallback(async () => {
+  /** 把当前未落盘内容保存完并返回是否成功；保存进行中又有新输入时会继续保存到最新内容。 */
+  const flushSave = useCallback(async (): Promise<boolean> => {
     clearTimer();
-    const current = noteRef.current;
-    if (!current || !dirtyRef.current) return;
-    dirtyRef.current = false;
-    try {
-      await saveNote(current.id, { title: current.title, content: current.content }, TILE_SOURCE);
-    } catch (err) {
-      dirtyRef.current = true;
-      toastRef.current.error(errorMessage(err));
-    }
+    return enqueueSaveRef.current(async () => {
+      while (dirtyRef.current) {
+        const current = noteRef.current;
+        if (!current) return true;
+        dirtyRef.current = false;
+        try {
+          const meta = await saveNote(
+            current.id,
+            { title: current.title, content: current.content },
+            TILE_SOURCE,
+            current.updatedAt,
+          );
+          if (noteRef.current?.id === current.id) {
+            // 记录后端版本号，供下一次保存做乐观并发校验；保留保存期间可能发生的新编辑
+            noteRef.current = { ...noteRef.current, updatedAt: meta.updatedAt };
+            setNote((prev) => (prev && prev.id === current.id ? { ...prev, updatedAt: meta.updatedAt } : prev));
+          }
+        } catch (err) {
+          dirtyRef.current = true;
+          toastRef.current.error(errorMessage(err));
+          return false;
+        }
+      }
+      return true;
+    });
   }, []);
+
+  // 退出 / 切换数据目录前，后端会请求所有窗口落盘并等待本窗口回执
+  useEffect(() => registerFlushHandler(flushSave), [flushSave]);
 
   const scheduleSave = useCallback(() => {
     dirtyRef.current = true;
@@ -120,6 +143,7 @@ export function TileNote({ noteId, dataDir }: { noteId: string; dataDir?: string
           noteRef.current.id,
           { title: noteRef.current.title, content: noteRef.current.content },
           TILE_SOURCE,
+          noteRef.current.updatedAt,
         ).catch(() => {});
       }
     };
@@ -143,6 +167,45 @@ export function TileNote({ noteId, dataDir }: { noteId: string; dataDir?: string
       unlistenFlush?.();
     };
   }, [flushSave]);
+
+  // 后端拦截磁贴的关闭请求：先保存，成功后再真正销毁窗口；失败则保持窗口打开，避免丢内容
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<string>("tile-close-requested", (event) => {
+      if (event.payload !== getCurrentWindow().label) return;
+      void (async () => {
+        if (await flushSave()) await getCurrentWindow().destroy().catch(() => {});
+      })();
+    })
+      .then((off) => {
+        if (cancelled) off();
+        else unlisten = off;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [flushSave]);
+
+  // 数据目录已切换：本窗口绑定的是旧目录里的便签，关闭以免把旧内容写进新目录
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen("data-dir-changed", () => {
+      void getCurrentWindow().destroy().catch(() => {});
+    })
+      .then((off) => {
+        if (cancelled) off();
+        else unlisten = off;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const insertSnippets = useCallback(
     (snippets: string[]) => {
@@ -187,7 +250,7 @@ export function TileNote({ noteId, dataDir }: { noteId: string; dataDir?: string
   };
 
   const closeTile = async () => {
-    await flushSave();
+    if (!(await flushSave())) return;
     await getCurrentWindow().close().catch(() => {});
   };
 

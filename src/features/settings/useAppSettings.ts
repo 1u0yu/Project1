@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { useToast } from "../../components/Toast";
-import { errorMessage, getDataDir, getSettings, quitNow, setSettings } from "../notes/api";
+import { errorMessage, getDataDir, getDataHealth, getSettings, setSettings } from "../notes/api";
 import { applyTheme, watchSystemTheme } from "./theme";
+import { flushAllWindows } from "./flushRegistry";
 import type { Settings } from "../../types";
 
 /**
@@ -29,6 +31,17 @@ export function useAppSettings() {
         applyTheme(loaded.theme);
       } catch (err) {
         if (!cancelled) toastRef.current.error(errorMessage(err));
+      }
+      // 启动时若有损坏的便签文件被隔离，明确告诉用户文件在哪，而不是静默消失
+      try {
+        const health = await getDataHealth();
+        if (!cancelled && health.corruptFiles.length > 0) {
+          toastRef.current.error(
+            `发现 ${health.corruptFiles.length} 个无法读取的便签文件（${health.corruptFiles.join("、")}），已移入数据目录的 corrupt 文件夹保留。`,
+          );
+        }
+      } catch {
+        // 健康检查失败不影响使用
       }
     })();
     return () => {
@@ -86,25 +99,34 @@ export function useAppSettings() {
     return watchSystemTheme(themeOption);
   }, [themeOption]);
 
-  // 退出前：后端先发 flush-and-quit 让各窗口保存未落盘内容，稍后强制退出
+  // 后端在退出 / 切换数据目录前发 "flush-request"：保存本窗口所有未落盘内容后回执。
+  // 回执成功与否决定后端是否继续退出 / 迁移，避免任何窗口的最后输入丢失。
   useEffect(() => {
     let unlistenFlush: (() => void) | undefined;
-    let unlistenQuit: (() => void) | undefined;
+    let unlistenQuitBlocked: (() => void) | undefined;
     let cancelled = false;
     void (async () => {
       try {
-        const offFlush = await listen("flush-and-quit", () => {
-          window.dispatchEvent(new CustomEvent("sujian:flush"));
+        const offFlush = await listen<{ id: number }>("flush-request", (event) => {
+          void (async () => {
+            let ok = false;
+            try {
+              ok = await flushAllWindows();
+            } catch {
+              ok = false;
+            }
+            void invoke("flush_ack", { id: event.payload.id, ok }).catch(() => {});
+          })();
         });
-        const offQuit = await listen("quit-now", () => {
-          void quitNow();
+        const offQuitBlocked = await listen("quit-blocked", () => {
+          toastRef.current.error("有窗口的内容未能保存，已取消退出。请检查磁盘空间或权限后重试。");
         });
         if (cancelled) {
           offFlush();
-          offQuit();
+          offQuitBlocked();
         } else {
           unlistenFlush = offFlush;
-          unlistenQuit = offQuit;
+          unlistenQuitBlocked = offQuitBlocked;
         }
       } catch {
         // 忽略
@@ -113,7 +135,7 @@ export function useAppSettings() {
     return () => {
       cancelled = true;
       unlistenFlush?.();
-      unlistenQuit?.();
+      unlistenQuitBlocked?.();
     };
   }, []);
 
@@ -121,6 +143,14 @@ export function useAppSettings() {
     const current = settingsRef.current;
     if (!current) return;
     const next: Settings = { ...current, ...patch };
+    // 切换数据目录前，先把本窗口所有未落盘内容保存成功；失败则取消切换（后端还会再握手所有窗口）
+    const switchingDataDir = patch.dataDir !== undefined && patch.dataDir !== current.dataDir;
+    if (switchingDataDir) {
+      if (!(await flushAllWindows())) {
+        toastRef.current.error("有内容未能保存，已取消切换数据目录。请稍后重试。");
+        return;
+      }
+    }
     // 主题先在本地生效，避免等待往返造成闪烁
     if (patch.theme && patch.theme !== current.theme) {
       applyTheme(next.theme);

@@ -15,3 +15,6 @@ Thumbs.db
 .vscode/
 .idea/
 coverage/
+
+# local version backups
+backup/

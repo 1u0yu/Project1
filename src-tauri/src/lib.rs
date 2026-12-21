@@ -1,5 +1,6 @@
 //! 素笺后端入口：状态管理、Tauri 命令、插件与事件。
 
+mod atomic;
 mod board;
 mod desktop;
 mod error;
@@ -12,10 +13,12 @@ use error::AppError;
 use settings::Settings;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
-use store::{Note, NoteMeta, NotePatch, NoteStore};
+use std::time::{Duration, Instant};
+use store::{Note, NoteMeta, NotePatch, NoteStore, TrashItem};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::oneshot;
 
 pub const NOTES_CHANGED_EVENT: &str = "notes-changed";
 
@@ -31,6 +34,102 @@ pub struct AppState {
     /// 脑图拓扑的内存副本：key 为分组 id，空串表示未分组（board.json）。
     /// 分组脑图存于 `boards/<groupId>.json`；桌面模式不读写也不加载正文
     pub boards: Mutex<HashMap<String, board::Board>>,
+    /// 启动/切换数据目录时被移入 corrupt/ 的损坏便签文件名（用于提示用户）
+    pub health: Mutex<DataHealth>,
+    /// 正在等待各窗口确认保存的请求（见 flush_all_windows）
+    pub(crate) flushes: Mutex<HashMap<u64, FlushWaiter>>,
+}
+
+/// 数据健康信息：本次会话中被隔离的损坏便签文件名。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataHealth {
+    pub corrupt_files: Vec<String>,
+}
+
+pub(crate) struct FlushWaiter {
+    pending: usize,
+    ok: bool,
+    tx: Option<oneshot::Sender<bool>>,
+}
+
+static FLUSH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, serde::Serialize)]
+struct FlushRequest {
+    id: u64,
+}
+
+/// 让所有窗口立即保存各自的未落盘内容，并等待每个窗口回执；任一窗口保存失败或超时返回 false。
+/// 前端监听 `flush-request`，保存完成后调用 `flush_ack(id, ok)`。
+pub(crate) async fn flush_all_windows(app: &AppHandle) -> bool {
+    let window_count = app.webview_windows().len();
+    if window_count == 0 {
+        return true;
+    }
+    let id = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = oneshot::channel::<bool>();
+    {
+        let state = app.state::<AppState>();
+        let Ok(mut map) = state.flushes.lock() else {
+            return false;
+        };
+        map.insert(
+            id,
+            FlushWaiter {
+                pending: window_count,
+                ok: true,
+                tx: Some(tx),
+            },
+        );
+    }
+    let _ = app.emit("flush-request", FlushRequest { id });
+    match tokio::time::timeout(Duration::from_secs(4), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            if let Ok(mut map) = app.state::<AppState>().flushes.lock() {
+                map.remove(&id);
+            }
+            false
+        }
+    }
+}
+
+#[tauri::command]
+fn flush_ack(state: State<AppState>, id: u64, ok: bool) {
+    let mut map = match state.flushes.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    let finished = match map.get_mut(&id) {
+        Some(waiter) => {
+            waiter.pending = waiter.pending.saturating_sub(1);
+            waiter.ok = waiter.ok && ok;
+            if waiter.pending == 0 {
+                Some(waiter.ok)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    if let Some(result) = finished {
+        if let Some(waiter) = map.remove(&id) {
+            if let Some(tx) = waiter.tx {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn data_health(state: State<AppState>) -> Result<DataHealth, AppError> {
+    state
+        .health
+        .lock()
+        .map(|health| health.clone())
+        .map_err(|_| AppError::new("state", "健康状态锁失效"))
 }
 
 impl AppState {
@@ -196,8 +295,11 @@ fn notes_save(
     id: String,
     patch: NotePatch,
     source: Option<String>,
+    expected_updated_at: Option<i64>,
 ) -> Result<NoteMeta, AppError> {
-    let meta = state.store()?.save(&id, patch)?;
+    let meta = state
+        .store()?
+        .save_if_unchanged(&id, patch, expected_updated_at)?;
     emit_changed(&app, &id, "saved", source.as_deref());
     Ok(meta)
 }
@@ -209,6 +311,25 @@ fn notes_delete(app: AppHandle, state: State<AppState>, id: String, source: Opti
     remove_note_from_board_and_emit(&app, &state, &id)?;
     emit_changed(&app, &id, "deleted", source.as_deref());
     Ok(())
+}
+
+// ---------- 回收站 ----------
+
+#[tauri::command]
+fn notes_trash_list(state: State<AppState>) -> Result<Vec<TrashItem>, AppError> {
+    state.store()?.trash_list()
+}
+
+#[tauri::command]
+fn notes_trash_restore(app: AppHandle, state: State<AppState>, trash_id: String) -> Result<NoteMeta, AppError> {
+    let meta = state.store()?.trash_restore(&trash_id)?;
+    emit_changed(&app, &meta.id, "created", None);
+    Ok(meta)
+}
+
+#[tauri::command]
+fn notes_trash_empty(state: State<AppState>) -> Result<(), AppError> {
+    state.store()?.trash_empty()
 }
 
 /// 便签删除或合并后，从 board 里移除节点并落盘、广播。
@@ -480,7 +601,11 @@ fn settings_get(state: State<AppState>) -> Result<Settings, AppError> {
 }
 
 #[tauri::command]
-fn settings_set(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<Settings, AppError> {
+async fn settings_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<Settings, AppError> {
     let current = state
         .settings
         .lock()
@@ -501,6 +626,16 @@ fn settings_set(app: AppHandle, state: State<AppState>, settings: Settings) -> R
     // 数据目录变更：先校验/迁移，成功后再落盘设置，失败则回滚快捷键
     let data_dir_changed = next.data_dir != current.data_dir;
     if data_dir_changed {
+        // 迁移前让所有窗口（含磁贴、快捷便签）把未落盘内容保存完；有失败/超时就取消切换。
+        if !flush_all_windows(&app).await {
+            if shortcut_changed {
+                let _ = desktop::apply_shortcut(&app, &current.shortcut);
+            }
+            return Err(AppError::new(
+                "dataDir",
+                "有窗口的内容未能保存，已取消切换数据目录，请稍后重试。",
+            ));
+        }
         if let Err(err) = switch_data_dir(&app, &state, &next.data_dir) {
             if shortcut_changed {
                 let _ = desktop::apply_shortcut(&app, &current.shortcut);
@@ -568,6 +703,13 @@ fn switch_data_dir(app: &AppHandle, state: &AppState, target: &Option<String>) -
             .lock()
             .map_err(|_| AppError::new("state", "存储状态锁失效"))?;
         *store = NoteStore::new(&next_dir);
+    }
+    // 新目录里若有无法解析的便签文件，同样隔离到 corrupt/ 并记录，供前端提示
+    if let Ok(guard) = state.store.lock() {
+        let quarantined = guard.quarantine_corrupt();
+        if let Ok(mut health) = state.health.lock() {
+            health.corrupt_files = quarantined;
+        }
     }
     // 切目录后重新载入该目录下的分组脑图（未分组 + 各组），并用新目录的便签列表对齐
     if app.get_webview_window("tile-tree").is_some() {
@@ -763,6 +905,7 @@ pub fn run() {
             }
 
             let store_for_board = NoteStore::new(&data_dir);
+            let corrupt_files = store_for_board.quarantine_corrupt();
             // 启动时对齐一次全部分组脑图：清理文件里可能残留的悬空引用（不写盘，除非后续保存）
             let initial_boards = load_all_boards(&data_dir, &store_for_board);
 
@@ -773,6 +916,8 @@ pub fn run() {
                 settings: Mutex::new(loaded_settings),
                 tile_save_last: Mutex::new(HashMap::new()),
                 boards: Mutex::new(initial_boards),
+                health: Mutex::new(DataHealth { corrupt_files }),
+                flushes: Mutex::new(HashMap::new()),
             });
 
             desktop::setup(app)?;
@@ -804,6 +949,11 @@ pub fn run() {
             notes_export_markdown,
             notes_save_image_bytes,
             notes_import_image,
+            notes_trash_list,
+            notes_trash_restore,
+            notes_trash_empty,
+            data_health,
+            flush_ack,
             settings_get,
             settings_set,
             open_tile_window,

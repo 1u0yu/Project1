@@ -6,12 +6,15 @@ import { Titlebar } from "../components/Titlebar";
 import { NoteCard } from "../components/NoteCard";
 import { ConfirmDialog, MoreMenu, PromptDialog } from "../components/Dialog";
 import { SettingsPanel } from "../components/SettingsPanel";
+import { TrashDialog } from "../components/TrashDialog";
 import { MarkdownPreviewLazy } from "../features/markdown/MarkdownPreviewLazy";
 import { MarkdownEditor, type MarkdownEditorHandle } from "../features/editor/MarkdownEditorLazy";
 import { BoardWorkspaceLazy } from "../features/board/BoardWorkspaceLazy";
 import "../features/board/board.css";
 import { useImageInsert } from "../features/images/useImageInsert";
 import { useFileDrop } from "../features/images/useFileDrop";
+import { createSerialSaver } from "../features/notes/saveQueue";
+import { registerFlushHandler } from "../features/settings/flushRegistry";
 import {
   createNote,
   deleteNote,
@@ -45,6 +48,7 @@ import {
   IconSearch,
   IconSettings,
   IconTile,
+  IconTrash,
   IconUpload,
 } from "../components/Icons";
 import type { Group, NavMode, Note, NoteMeta, Settings, ViewMode } from "../types";
@@ -75,12 +79,15 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   draftRef.current = draft;
   const dirtyRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
+  // 保存串行队列：定时保存与失焦/切换/退出前的保存不会并发提交同一份草稿
+  const enqueueSaveRef = useRef(createSerialSaver());
   const [viewMode, setViewMode] = useState<ViewMode>("edit");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
   const [tagInput, setTagInput] = useState("");
   const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<NoteMeta | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showTrash, setShowTrash] = useState(false);
   const [loaded, setLoaded] = useState(false);
   // 主窗口双态：便签（列表 + 编辑）｜脑图（按需懒加载）
   const [surface, setSurface] = useState<"notes" | "board">("notes");
@@ -197,26 +204,44 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
     }
   }, []);
 
-  const flushSave = useCallback(async () => {
+  /** 把当前未落盘内容保存完并返回是否成功；保存进行中又有新输入时会继续保存到最新内容。 */
+  const flushSave = useCallback(async (): Promise<boolean> => {
     cancelPendingSave();
-    const current = draftRef.current;
-    if (!current || !dirtyRef.current) return;
-    dirtyRef.current = false;
-    setSaveState("saving");
-    try {
-      const meta = await saveNote(
-        current.id,
-        { title: current.title, content: current.content, tags: current.tags, pinned: current.pinned },
-        MAIN_SOURCE,
-      );
-      setNotes((list) => upsertMeta(list, meta));
-      setSaveState("saved");
-    } catch (err) {
-      dirtyRef.current = true;
-      setSaveState("idle");
-      toastRef.current.error(errorMessage(err));
-    }
+    return enqueueSaveRef.current(async () => {
+      let result = true;
+      while (dirtyRef.current) {
+        const current = draftRef.current;
+        if (!current) return true;
+        dirtyRef.current = false;
+        setSaveState("saving");
+        try {
+          const meta = await saveNote(
+            current.id,
+            { title: current.title, content: current.content, tags: current.tags, pinned: current.pinned },
+            MAIN_SOURCE,
+            current.updatedAt,
+          );
+          if (draftRef.current?.id === current.id) {
+            // 记录后端版本号，供下一次保存做乐观并发校验；保留保存期间可能发生的新编辑
+            draftRef.current = { ...draftRef.current, updatedAt: meta.updatedAt };
+            setDraft((prev) => (prev && prev.id === current.id ? { ...prev, updatedAt: meta.updatedAt } : prev));
+          }
+          setNotes((list) => upsertMeta(list, meta));
+          setSaveState("saved");
+        } catch (err) {
+          dirtyRef.current = true;
+          setSaveState("idle");
+          toastRef.current.error(errorMessage(err));
+          result = false;
+          break;
+        }
+      }
+      return result;
+    });
   }, [cancelPendingSave]);
+
+  // 退出 / 切换数据目录前，后端会请求所有窗口落盘并等待本窗口回执
+  useEffect(() => registerFlushHandler(flushSave), [flushSave]);
 
   const scheduleSave = useCallback(() => {
     dirtyRef.current = true;
@@ -252,6 +277,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
           draftRef.current.id,
           { title: draftRef.current.title, content: draftRef.current.content, tags: draftRef.current.tags, pinned: draftRef.current.pinned },
           MAIN_SOURCE,
+          draftRef.current.updatedAt,
         ).catch(() => {});
       }
     };
@@ -271,7 +297,8 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
         setSearchIds(null);
         setNav("all");
       }
-      await flushSave();
+      // 保存失败（磁盘错误 / 版本冲突）时停留在当前便签，避免把未保存的修改丢掉
+      if (!(await flushSave())) return;
       try {
         const loadedNote = await getNote(id);
         dirtyRef.current = false;
@@ -290,9 +317,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
 
   // 切换分组：先落盘，再清空当前草稿并选中该组第一条
   const switchGroup = useCallback(
-    async (groupId: string | null) => {
-      if (activeGroupRef.current === groupId) return;
-      await flushSave();
+    async (groupId: string | null): Promise<boolean> => {
+      if (activeGroupRef.current === groupId) return true;
+      if (!(await flushSave())) return false;
       cancelPendingSave();
       dirtyRef.current = false;
       setDraft(null);
@@ -307,6 +334,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
         const first = notesRef.current.find((note) => (note.groupId ?? null) === groupId);
         if (first) void selectNote(first.id);
       });
+      return true;
     },
     [flushSave, cancelPendingSave, selectNote],
   );
@@ -354,8 +382,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
     void (async () => {
       try {
         const off = await listen("open-board", () => {
-          void flushSave();
-          setSurface("board");
+          void (async () => {
+            if (await flushSave()) setSurface("board");
+          })();
         });
         if (cancelled) off();
         else unlisten = off;
@@ -376,16 +405,20 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
     void (async () => {
       try {
         const off = await listen<{ noteId: string; group: string | null }>("tree-tile-focus-note", (event) => {
-          const target = event.payload;
-          // 便签所在分组可能不是当前分组：先切过去
-          if ((target.group ?? null) !== activeGroupRef.current) {
-            activeGroupRef.current = target.group ?? null;
-            setActiveGroup(target.group ?? null);
-            setDraft(null);
-            setActiveId(null);
-          }
-          setSurface("board");
-          setBoardFocusId(target.noteId);
+          void (async () => {
+            // 切走前先保存当前草稿：保存失败则留在原处，避免丢弃未落盘内容
+            if (!(await flushSave())) return;
+            const target = event.payload;
+            // 便签所在分组可能不是当前分组：先切过去
+            if ((target.group ?? null) !== activeGroupRef.current) {
+              activeGroupRef.current = target.group ?? null;
+              setActiveGroup(target.group ?? null);
+              setDraft(null);
+              setActiveId(null);
+            }
+            setSurface("board");
+            setBoardFocusId(target.noteId);
+          })();
         });
         if (cancelled) off();
         else unlisten = off;
@@ -397,7 +430,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
       cancelled = true;
       unlisten?.();
     };
-  }, []);
+  }, [flushSave]);
 
   // 初始：优先选中第一条（或保持上次所选）
   useEffect(() => {
@@ -413,7 +446,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   // 新建便签
   const handleCreate = useCallback(async () => {
     try {
-      await flushSave();
+      if (!(await flushSave())) return;
       const created = await createNote(MAIN_SOURCE, activeGroupRef.current);
       dirtyRef.current = false;
       setDraft(created);
@@ -448,8 +481,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
         document.getElementById("note-search-input")?.focus();
       } else if (ctrl && event.key.toLowerCase() === "b") {
         event.preventDefault();
-        void flushSave();
-        setSurface((prev) => (prev === "board" ? "notes" : "board"));
+        void (async () => {
+          if (await flushSave()) setSurface((prev) => (prev === "board" ? "notes" : "board"));
+        })();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -514,7 +548,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   // 打开磁贴小窗
   const handleOpenTile = async () => {
     if (!draft) return;
-    await flushSave();
+    if (!(await flushSave())) return;
     try {
       await openTileWindow(draft.id);
     } catch (err) {
@@ -526,7 +560,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const handleExport = async () => {
     const current = draftRef.current;
     if (!current) return;
-    await flushSave();
+    if (!(await flushSave())) return;
     try {
       const target = await saveDialog({
         title: "导出为 Markdown",
@@ -545,7 +579,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const importFromPath = useCallback(
     async (path: string) => {
       try {
-        await flushSave();
+        if (!(await flushSave())) return;
         const note = await importMarkdown(path, MAIN_SOURCE);
         if (activeGroupRef.current) await setNoteGroup(note.id, activeGroupRef.current, MAIN_SOURCE);
         await reloadList();
@@ -603,13 +637,17 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   // 真正删除
   const performDelete = async (meta: NoteMeta) => {
     try {
-      if (draftRef.current?.id === meta.id) {
+      const deletingCurrent = draftRef.current?.id === meta.id;
+      if (deletingCurrent) {
         cancelPendingSave();
         dirtyRef.current = false;
+      }
+      await deleteNote(meta.id, MAIN_SOURCE);
+      if (deletingCurrent && draftRef.current?.id === meta.id) {
+        draftRef.current = null;
         setDraft(null);
         setActiveId(null);
       }
-      await deleteNote(meta.id, MAIN_SOURCE);
       const list = await listNotes();
       setNotes(list);
       toast.show("已删除");
@@ -677,7 +715,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const handleDeleteGroup = async (group: Group) => {
     setConfirmDeleteGroup(null);
     try {
-      if (activeGroupRef.current === group.id) await switchGroup(null);
+      if (activeGroupRef.current === group.id) {
+        if (!(await switchGroup(null))) return;
+      }
       await deleteGroup(group.id);
       await reloadGroups();
       toast.show(`已删除分组「${group.name}」，组内便签已移回未分组`);
@@ -690,7 +730,7 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
   const moveNoteToGroup = async (noteId: string, groupId: string | null) => {
     try {
       if (draftRef.current?.id === noteId) {
-        await flushSave();
+        if (!(await flushSave())) return;
         dirtyRef.current = false;
       }
       await setNoteGroup(noteId, groupId, MAIN_SOURCE);
@@ -771,8 +811,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             <button
               className={surface === "board" ? "active" : ""}
               onClick={() => {
-                void flushSave();
-                setSurface("board");
+                void (async () => {
+                  if (await flushSave()) setSurface("board");
+                })();
               }}
               title="脑图：自由组合卡片"
             >
@@ -863,8 +904,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             className="nav-item"
             title="打开当前分组的脑图 (Ctrl+B)"
             onClick={() => {
-              void flushSave();
-              setSurface("board");
+              void (async () => {
+                if (await flushSave()) setSurface("board");
+              })();
             }}
           >
             <IconBoard size={15} />
@@ -895,6 +937,9 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
           <div className="sidebar-footer">
             <button className="icon-btn" title="导入 Markdown" onClick={() => void handleImport()}>
               <IconUpload size={16} />
+            </button>
+            <button className="icon-btn" title="回收站" onClick={() => setShowTrash(true)}>
+              <IconTrash size={16} />
             </button>
             <span className="version-label">素笺 v0.1</span>
             <button className="icon-btn" title="设置" onClick={() => setShowSettings(true)}>
@@ -1058,9 +1103,11 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
                   className="icon-btn"
                   title="在脑图中打开 (Ctrl+B)"
                   onClick={() => {
-                    void flushSave();
-                    setSurface("board");
-                    if (draft) setBoardFocusId(draft.id);
+                    void (async () => {
+                      if (!(await flushSave())) return;
+                      setSurface("board");
+                      if (draft) setBoardFocusId(draft.id);
+                    })();
                   }}
                 >
                   <IconBoard size={16} />
@@ -1180,9 +1227,11 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
             onClick={() => {
               const id = noteMenu.noteId;
               setNoteMenu(null);
-              void flushSave();
-              setSurface("board");
-              setBoardFocusId(id);
+              void (async () => {
+                if (!(await flushSave())) return;
+                setSurface("board");
+                setBoardFocusId(id);
+              })();
             }}
           >
             在脑图中打开
@@ -1290,6 +1339,8 @@ export function MainWindow({ settings, dataDir, updateSettings }: MainWindowProp
           onClose={() => setShowSettings(false)}
         />
       )}
+
+      {showTrash && <TrashDialog onClose={() => setShowTrash(false)} onRestored={reloadList} />}
     </div>
   );
 }
