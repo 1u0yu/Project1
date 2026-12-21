@@ -13,17 +13,12 @@
   --bg-list: #f4f1ea;
   --bg-elevated: #fffdf9;
   --bg-hover: #ebe6db;
-  --bg-active: #e3eee6;
   --bg-input: #fffdf9;
   --text: #1f1f1c;
   --text-secondary: #5a5a53;
   --text-muted: #8c8c82;
   --border: #e2dccf;
   --border-strong: #d3ccbc;
-  --accent: #2f6b4a;
-  --accent-hover: #24573b;
-  --accent-soft: #e2efe7;
-  --accent-contrast: #ffffff;
   --danger: #bf3b2e;
   --danger-soft: #f9e9e6;
   --shadow: 0 8px 28px rgba(40, 35, 25, 0.14);
@@ -38,23 +33,113 @@
   --bg-list: #1a1917;
   --bg-elevated: #252421;
   --bg-hover: #2d2b27;
-  --bg-active: #1f3327;
   --bg-input: #242320;
   --text: #e9e5dd;
   --text-secondary: #b5b1a8;
   --text-muted: #84817a;
   --border: #33312c;
   --border-strong: #403d37;
-  --accent: #5fb884;
-  --accent-hover: #74c898;
-  --accent-soft: #22362a;
-  --accent-contrast: #0f1f16;
   --danger: #e57368;
   --danger-soft: #3a2320;
   --shadow: 0 10px 32px rgba(0, 0, 0, 0.5);
   --overlay: rgba(0, 0, 0, 0.5);
   --code-bg: #2c2a26;
   --mark-bg: #5c4f1c;
+}
+
+/* 主题色（强调色）：默认「海蓝」，每套配色分别针对浅色 / 深色取值，
+   并为 --bg-active（选中行底色）配一个同色系的淡底。
+   新增配色时同步更新 theme.ts 的 ACCENT_OPTIONS、index.html 的首帧白名单与后端 settings.rs。 */
+:root,
+:root[data-accent="blue"] {
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eef4ff;
+  --accent-contrast: #ffffff;
+  --bg-active: #e4ecfc;
+}
+:root[data-theme="dark"],
+:root[data-theme="dark"][data-accent="blue"] {
+  --accent: #7aa2ff;
+  --accent-hover: #93b4ff;
+  --accent-soft: #1e2a47;
+  --accent-contrast: #0b1530;
+  --bg-active: #1d2a45;
+}
+
+:root[data-accent="violet"] {
+  --accent: #7c3aed;
+  --accent-hover: #6d28d9;
+  --accent-soft: #efe7fd;
+  --accent-contrast: #ffffff;
+  --bg-active: #ece3fc;
+}
+:root[data-theme="dark"][data-accent="violet"] {
+  --accent: #b197fc;
+  --accent-hover: #c1a9ff;
+  --accent-soft: #2d2445;
+  --accent-contrast: #170f28;
+  --bg-active: #2b2242;
+}
+
+:root[data-accent="teal"] {
+  --accent: #0f766e;
+  --accent-hover: #115e59;
+  --accent-soft: #d9f1ee;
+  --accent-contrast: #ffffff;
+  --bg-active: #d8efec;
+}
+:root[data-theme="dark"][data-accent="teal"] {
+  --accent: #5ecfc5;
+  --accent-hover: #7ddcd3;
+  --accent-soft: #173432;
+  --accent-contrast: #06211f;
+  --bg-active: #193634;
+}
+
+:root[data-accent="rose"] {
+  --accent: #be185d;
+  --accent-hover: #9d174d;
+  --accent-soft: #fce7f3;
+  --accent-contrast: #ffffff;
+  --bg-active: #fbe1ef;
+}
+:root[data-theme="dark"][data-accent="rose"] {
+  --accent: #f472b6;
+  --accent-hover: #f78fc3;
+  --accent-soft: #3b2130;
+  --accent-contrast: #2a0a1a;
+  --bg-active: #392230;
+}
+
+:root[data-accent="amber"] {
+  --accent: #c2410c;
+  --accent-hover: #9a3412;
+  --accent-soft: #fef0e6;
+  --accent-contrast: #ffffff;
+  --bg-active: #fce6d9;
+}
+:root[data-theme="dark"][data-accent="amber"] {
+  --accent: #f59e5b;
+  --accent-hover: #fbb47e;
+  --accent-soft: #3d2a1d;
+  --accent-contrast: #221206;
+  --bg-active: #3b2a1e;
+}
+
+:root[data-accent="green"] {
+  --accent: #2f6b4a;
+  --accent-hover: #24573b;
+  --accent-soft: #e2efe7;
+  --accent-contrast: #ffffff;
+  --bg-active: #e3eee6;
+}
+:root[data-theme="dark"][data-accent="green"] {
+  --accent: #5fb884;
+  --accent-hover: #74c898;
+  --accent-soft: #22362a;
+  --accent-contrast: #0f1f16;
+  --bg-active: #1f3327;
 }
 
 html.theme-transition,
@@ -1187,6 +1272,46 @@ button:focus-visible {
   background: var(--bg-elevated);
   color: var(--accent);
   font-weight: 600;
+}
+.accent-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.accent-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.accent-option:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.accent-option.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+.accent-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: #fff;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
 }
 .text-input {
   height: 32px;

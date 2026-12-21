@@ -10,6 +10,9 @@
         var t = localStorage.getItem("sujian-theme") || "system";
         var d = t === "dark" || (t === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
         document.documentElement.setAttribute("data-theme", d ? "dark" : "light");
+        var a = localStorage.getItem("sujian-accent") || "blue";
+        var allowed = { blue: 1, violet: 1, teal: 1, rose: 1, amber: 1, green: 1 };
+        document.documentElement.setAttribute("data-accent", allowed[a] ? a : "blue");
       } catch (e) {}
     </script>
   </head>

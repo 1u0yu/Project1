@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- 主题色切换：设置 → 外观新增「主题色」，内置海蓝（新默认）、紫藤、青碧、莓红、琥珀、松绿（原色）六套强调色；每套分别适配浅色 / 深色（强调色、悬停色、柔底与选中行底色），设置面板以色点 + 名称展示；`settings.json` 新增 `accent` 字段（旧配置缺省回落 `blue`，非法值规整为 `blue`），所有窗口通过 `settings-changed` 同步；`index.html` 首帧脚本从 localStorage 读取 `data-accent` 避免闪烁；新增 `tests/unit/theme.test.ts`
 - 回收站：删除便签时把便签 JSON 与图片目录整体移入 `trash/`；主窗口侧栏底部新增「回收站」，可逐条恢复（同 id 便签仍在时拒绝覆盖）或二次确认后清空；新增命令 `notes_trash_list / notes_trash_restore / notes_trash_empty`
 - 数据可靠性：
   - 写盘改为「同目录唯一临时文件（进程号 + 序号）→ `sync_all` → rename 原子替换」，便签、图片、设置、分组、脑图、磁贴布局统一走 `atomic.rs::write_bytes_atomic`；失败自动清理临时文件，原文件保持原样

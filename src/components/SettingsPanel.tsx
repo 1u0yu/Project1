@@ -3,7 +3,8 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Settings, ThemeOption } from "../types";
 import { getDataDir, getDefaultDataDir } from "../features/notes/api";
-import { IconClose, IconMonitor, IconMoon, IconSettings, IconSun } from "./Icons";
+import { ACCENT_OPTIONS, resolveAccent } from "../features/settings/theme";
+import { IconCheck, IconClose, IconMonitor, IconMoon, IconSettings, IconSun } from "./Icons";
 
 interface SettingsPanelProps {
   settings: Settings | null;
@@ -57,6 +58,7 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
   if (!settings) return null;
 
   const isCustom = !!settings.dataDir;
+  const activeAccent = resolveAccent(settings.accent);
 
   async function applyShortcut() {
     if (shortcutBusy) return;
@@ -132,6 +134,33 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
                   {label}
                 </button>
               ))}
+            </div>
+          </div>
+
+          <div className="settings-field">
+            <div className="settings-label">主题色</div>
+            <div className="accent-grid" role="group" aria-label="主题色">
+              {ACCENT_OPTIONS.map(({ value, label, color }) => {
+                const active = activeAccent === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    className={`accent-option${active ? " active" : ""}`}
+                    aria-pressed={active}
+                    title={label}
+                    onClick={() => void onUpdate({ accent: value })}
+                  >
+                    <span className="accent-dot" style={{ background: color }}>
+                      {active && <IconCheck size={11} />}
+                    </span>
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="settings-desc">
+              改变按钮、选中态与高亮的强调色，浅色 / 深色下各自适配。默认「海蓝」，原来的「松绿」仍可选择。
             </div>
           </div>
 

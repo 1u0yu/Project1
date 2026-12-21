@@ -15,6 +15,10 @@ fn default_theme() -> String {
     "system".into()
 }
 
+fn default_accent() -> String {
+    "blue".into()
+}
+
 fn default_shortcut() -> String {
     DEFAULT_SHORTCUT.into()
 }
@@ -29,6 +33,9 @@ pub struct Settings {
     /// "system" | "light" | "dark"
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 主题色（强调色）："blue" | "violet" | "teal" | "rose" | "amber" | "green"
+    #[serde(default = "default_accent")]
+    pub accent: String,
     /// 全局快捷键字符串，例如 "Ctrl+Space"；为空字符串表示不注册。
     #[serde(default = "default_shortcut")]
     pub shortcut: String,
@@ -44,6 +51,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            accent: default_accent(),
             shortcut: default_shortcut(),
             close_to_tray: true,
             data_dir: None,
@@ -57,12 +65,17 @@ impl Settings {
             "light" | "dark" | "system" => self.theme,
             _ => default_theme(),
         };
+        let accent = match self.accent.as_str() {
+            "blue" | "violet" | "teal" | "rose" | "amber" | "green" => self.accent,
+            _ => default_accent(),
+        };
         let data_dir = self
             .data_dir
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Self {
             theme,
+            accent,
             shortcut: self.shortcut.trim().to_string(),
             close_to_tray: self.close_to_tray,
             data_dir,
@@ -143,6 +156,7 @@ mod tests {
         let settings = load_settings(&dir);
         assert_eq!(settings, Settings::default());
         assert_eq!(settings.theme, "system");
+        assert_eq!(settings.accent, "blue");
         assert_eq!(settings.shortcut, "Ctrl+Space");
         assert!(settings.close_to_tray);
         fs::remove_dir_all(dir).ok();
@@ -155,6 +169,7 @@ mod tests {
             &dir,
             &Settings {
                 theme: "neon".into(),
+                accent: "neon".into(),
                 shortcut: "  Alt+Space ".into(),
                 close_to_tray: false,
                 data_dir: Some("  ".into()),
@@ -162,6 +177,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved.theme, "system");
+        assert_eq!(saved.accent, "blue");
         assert_eq!(saved.shortcut, "Alt+Space");
         assert!(!saved.close_to_tray);
         assert_eq!(saved.data_dir, None);
@@ -175,8 +191,34 @@ mod tests {
         fs::write(dir.join(SETTINGS_FILE), r#"{"theme":"dark"}"#).unwrap();
         let settings = load_settings(&dir);
         assert_eq!(settings.theme, "dark");
+        assert_eq!(settings.accent, "blue");
         assert_eq!(settings.shortcut, "Ctrl+Space");
         assert!(settings.close_to_tray);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn accent_accepts_all_presets_and_survives_reload() {
+        let dir = temp_dir("settings-accent");
+        for accent in ["blue", "violet", "teal", "rose", "amber", "green"] {
+            let saved = save_settings(
+                &dir,
+                &Settings {
+                    accent: accent.into(),
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(saved.accent, accent);
+            assert_eq!(load_settings(&dir).accent, accent);
+        }
+        // 旧版本 settings.json 没有 accent 字段：读出来应为新的默认主题色
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"theme":"light","shortcut":"Ctrl+Space","closeToTray":true}"#,
+        )
+        .unwrap();
+        assert_eq!(load_settings(&dir).accent, "blue");
         fs::remove_dir_all(dir).ok();
     }
 

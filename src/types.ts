@@ -39,8 +39,12 @@ export interface NotePatch {
 
 export type ThemeOption = "system" | "light" | "dark";
 
+/** 主题色（强调色）预设，与 global.css 中的 data-accent 配色一一对应。 */
+export type AccentOption = "blue" | "violet" | "teal" | "rose" | "amber" | "green";
+
 export interface Settings {
   theme: ThemeOption;
+  accent: AccentOption;
   shortcut: string;
   closeToTray: boolean;
   /** 自定义数据目录；undefined/null 表示使用默认目录 */

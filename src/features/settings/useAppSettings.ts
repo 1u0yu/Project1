@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useToast } from "../../components/Toast";
 import { errorMessage, getDataDir, getDataHealth, getSettings, setSettings } from "../notes/api";
-import { applyTheme, watchSystemTheme } from "./theme";
+import { applyAccent, applyTheme, resolveAccent, watchSystemTheme } from "./theme";
 import { flushAllWindows } from "./flushRegistry";
 import type { Settings } from "../../types";
 
@@ -29,6 +29,7 @@ export function useAppSettings() {
         setLocalSettings(loaded);
         setDataDir(dir);
         applyTheme(loaded.theme);
+        applyAccent(resolveAccent(loaded.accent));
       } catch (err) {
         if (!cancelled) toastRef.current.error(errorMessage(err));
       }
@@ -58,6 +59,7 @@ export function useAppSettings() {
         const off = await listen<Settings>("settings-changed", (event) => {
           setLocalSettings(event.payload);
           applyTheme(event.payload.theme);
+          applyAccent(resolveAccent(event.payload.accent));
         });
         if (cancelled) off();
         else unlisten = off;
@@ -151,19 +153,25 @@ export function useAppSettings() {
         return;
       }
     }
-    // 主题先在本地生效，避免等待往返造成闪烁
-    if (patch.theme && patch.theme !== current.theme) {
+    // 主题 / 主题色先在本地生效，避免等待往返造成闪烁
+    const appearanceChanged =
+      (patch.theme !== undefined && patch.theme !== current.theme) ||
+      (patch.accent !== undefined && patch.accent !== current.accent);
+    if (appearanceChanged) {
       applyTheme(next.theme);
+      applyAccent(resolveAccent(next.accent));
       setLocalSettings(next);
     }
     try {
       const saved = await setSettings(next);
       setLocalSettings(saved);
       applyTheme(saved.theme);
+      applyAccent(resolveAccent(saved.accent));
     } catch (err) {
       // 保存失败（如快捷键被其他程序占用）：回退本地状态并提示原因
       setLocalSettings(current);
       applyTheme(current.theme);
+      applyAccent(resolveAccent(current.accent));
       toastRef.current.error(errorMessage(err));
     }
   }, []);
