@@ -248,3 +248,30 @@ Project_0/
    - 能力文件 `windows` 增加 `"quick-*"`；`App.tsx` 将 `label === "quick" || label.startsWith("quick-")` 路由到 `QuickNote`（窗口内通过 `getCurrentWindow().label` 区分）。
 3. **快捷到达脑图**：`lib.rs` 新增 `open_board_view(note_id?)`：显示主窗口；有 noteId 时复用 `focus_note_in_board`（切分组 + 聚焦），否则广播 `open-board`。入口：快捷便签/磁贴标题栏 `IconBoard` 按钮（带当前便签 id）；主窗口便签右键菜单「在脑图中打开」；编辑工具栏 `IconBoard` 按钮；侧栏当前分组下「本组脑图」；`Ctrl+B` 切换便签/脑图；托盘菜单「打开脑图」（`tray-board`）。
 4. **冒烟验证**（Xvfb + release）：Ctrl+Space 两次生成两个 `快捷便签` 窗口（位置 460,190 与 488,218，几何互不重叠），分别输入后两条便签均保存为 `groupId=null` 且互不覆盖；再次输入第一个窗口内容仍可编辑并保存；点 × 关闭有内容窗口 → 窗口消失、内容保留；关闭空窗口 → 窗口消失、便签被删除；连续 3 次开/关循环后仍可正常呼出；快捷便签点「在脑图中打开」→ 主窗口显示并切到脑图并聚焦该便签（卡片可见）；磁贴点编辑按钮进入编辑态，输入后 500ms 自动写入便签 JSON，再点切回预览显示新内容。
+
+
+## 15. 迭代记录（2026-12-21）：数据可靠性加固 + 主题色
+
+### 15.1 数据可靠性（`dcdf21b`）
+
+1. **原子写入**（`src-tauri/src/atomic.rs`）：`write_bytes_atomic` 统一为「同目录唯一临时文件（进程号 + 序号）→ `sync_all` → rename 替换」，失败清理临时文件、原文件保持原样；便签、图片、设置、分组、脑图、磁贴布局全部改走该函数。
+2. **乐观并发校验**：`notes_save` 新增可选 `expectedUpdatedAt`，与磁盘 `updatedAt` 不一致时返回 `code = "conflict"`，不静默覆盖其他窗口刚保存的内容；`updatedAt` 严格递增；主窗口 / 快捷便签 / 磁贴 / 脑图编辑覆盖层均携带版本号。
+3. **保存串行化**（`src/features/notes/saveQueue.ts`）：定时保存与失焦/关闭/切换前保存排成串行队列；保存进行中产生的新编辑会继续保存至最新内容；保存失败保留未落盘标记并阻止关闭窗口、切换便签/分组、打开磁贴/导出/导入等操作。
+4. **退出与切换数据目录握手**（`flushRegistry.ts` + Rust `flush_all_windows`）：后端向所有窗口发 `flush-request` 并等待 `flush_ack`，任一失败或 4 秒超时即取消；退出时等确认保存成功后再退出；切换数据目录在 `settings_set` 内先握手、失败自动回滚；快捷便签/磁贴在数据目录切换后关闭，避免旧内容写入新目录。
+5. **磁贴/快捷便签关闭不再丢最后输入**：关闭请求由后端拦截，先让前端保存，成功才销毁窗口，失败保持打开。
+6. **损坏便签隔离**：启动/切换目录时把无法解析的便签移入 `corrupt/<时间戳>-<文件名>`，`data_health` 命令告知前端提示；读取失败（如文件被占用）不误隔离。
+7. **数据目录迁移可回滚**：staging + 备份流程（先完整复制到目标临时目录，再备份被覆盖条目后逐个就位，失败回滚；跳过 `settings.json`、`trash/`、`corrupt/` 与迁移临时目录；目标目录已有且源里没有的文件保留）。
+8. **回收站**：删除便签时把便签 JSON 与图片目录整体移入 `trash/<时间戳>-<短id>/`；主窗口侧栏底部新增「回收站」（`TrashDialog.tsx`），可逐条恢复（同 id 便签仍在时拒绝覆盖）或二次确认后清空；新增命令 `notes_trash_list / notes_trash_restore / notes_trash_empty`。
+9. **测试**：Rust 单测 44 项（+9，含原子写入、冲突校验、回收站、迁移回滚等）；前端单测 62 项（+6，新增 `saveQueue.test.ts`）。
+
+### 15.2 主题色（`d615417`）
+
+- 设置 → 外观新增「主题色」：海蓝（新默认）、紫藤、青碧、莓红、琥珀、松绿（原色），设置面板以色点 + 名称展示。
+- 每套分别适配浅色 / 深色（强调色、悬停色、柔底、选中行底色）；`settings.json` 新增 `accent` 字段（旧配置缺省回落 `blue`，非法值规整为 `blue`），所有窗口经 `settings-changed` 同步；`index.html` 首帧脚本从 localStorage 读取 `data-accent` 避免闪烁。
+- 新增 `tests/unit/theme.test.ts`（3 项）。
+
+### 15.3 当前测试状态（2026-12-22）
+
+- `cargo test --lib`：44 项通过
+- `npx vitest run`：7 个文件 62 项通过
+- `npx tsc --noEmit`：无错误
