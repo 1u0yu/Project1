@@ -3,6 +3,7 @@ name = "sujian"
 version = "0.1.0"
 description = "素笺 — 轻量简洁的跨平台桌面便签"
 authors = ["19642"]
+license = "MIT"
 edition = "2021"
 
 [lib]

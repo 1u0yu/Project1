@@ -126,11 +126,6 @@ pub fn default_position(note_id: &str) -> (f64, f64) {
     (80.0 + col * 280.0, 80.0 + row * 200.0)
 }
 
-/// 未分组脑图的文件路径（`board.json`），保留给旧调用方。
-pub fn board_path(data_dir: &Path) -> PathBuf {
-    board_path_for(data_dir, "")
-}
-
 /// 指定分组 key 的脑图文件路径：key 为空串表示未分组（`board.json`），
 /// 否则为 `boards/<key>.json`（key 只保留字母数字、`-`、`_`）。
 pub fn board_path_for(data_dir: &Path, key: &str) -> PathBuf {
@@ -147,6 +142,7 @@ pub fn board_path_for(data_dir: &Path, key: &str) -> PathBuf {
 }
 
 /// 读取未分组脑图；文件缺失或损坏时返回空板（不阻塞应用启动）。
+#[cfg(test)]
 pub fn load_board(data_dir: &Path) -> Board {
     load_board_for(data_dir, "")
 }
@@ -159,6 +155,7 @@ pub fn load_board_for(data_dir: &Path, key: &str) -> Board {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub fn save_board(data_dir: &Path, board: &Board) -> Result<(), AppError> {
     save_board_for(data_dir, "", board)
 }
@@ -207,7 +204,9 @@ pub fn normalize_board(mut board: Board) -> Board {
             node.parent_id = None;
         }
     }
-    board.edges.retain(|edge| edge.from != edge.to && !edge.id.is_empty());
+    board
+        .edges
+        .retain(|edge| edge.from != edge.to && !edge.id.is_empty());
     board
 }
 
@@ -248,7 +247,10 @@ pub fn sanitize_board(mut board: Board, valid_ids: &HashSet<String>) -> Board {
     // 清理悬空/自环/重复自由连线
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
     board.edges.retain(|edge| {
-        if edge.from == edge.to || !board.nodes.contains_key(&edge.from) || !board.nodes.contains_key(&edge.to) {
+        if edge.from == edge.to
+            || !board.nodes.contains_key(&edge.from)
+            || !board.nodes.contains_key(&edge.to)
+        {
             return false;
         }
         let key = if edge.from < edge.to {
@@ -275,7 +277,9 @@ pub fn remove_note_from_board(board: &mut Board, note_id: &str) {
             node.parent_id = None;
         }
     }
-    board.edges.retain(|edge| edge.from != note_id && edge.to != note_id);
+    board
+        .edges
+        .retain(|edge| edge.from != note_id && edge.to != note_id);
     if board.tree_tile.root_id.as_deref() == Some(note_id) {
         board.tree_tile.root_id = None;
     }
@@ -343,7 +347,11 @@ pub fn merge_nodes_in_board(board: &mut Board, source_id: &str, target_id: &str)
             edge.to = target_id.to_string();
         }
     }
-    board.edges.retain(|edge| edge.from != edge.to && board.nodes.contains_key(&edge.from) && board.nodes.contains_key(&edge.to));
+    board.edges.retain(|edge| {
+        edge.from != edge.to
+            && board.nodes.contains_key(&edge.from)
+            && board.nodes.contains_key(&edge.to)
+    });
     // 去重
     let mut seen: HashSet<(String, String)> = HashSet::new();
     board.edges.retain(|edge| {
@@ -414,12 +422,33 @@ mod tests {
 
     #[test]
     fn sanitize_drops_missing_nodes_edges_and_cycles() {
-        let mut board = board_with_nodes(&[("a", Some("b")), ("b", Some("a")), ("c", None), ("ghost", None)]);
+        let mut board = board_with_nodes(&[
+            ("a", Some("b")),
+            ("b", Some("a")),
+            ("c", None),
+            ("ghost", None),
+        ]);
         board.edges = vec![
-            BoardEdge { id: "e1".into(), from: "a".into(), to: "c".into() },
-            BoardEdge { id: "e2".into(), from: "a".into(), to: "c".into() },
-            BoardEdge { id: "e3".into(), from: "a".into(), to: "a".into() },
-            BoardEdge { id: "e4".into(), from: "a".into(), to: "ghost".into() },
+            BoardEdge {
+                id: "e1".into(),
+                from: "a".into(),
+                to: "c".into(),
+            },
+            BoardEdge {
+                id: "e2".into(),
+                from: "a".into(),
+                to: "c".into(),
+            },
+            BoardEdge {
+                id: "e3".into(),
+                from: "a".into(),
+                to: "a".into(),
+            },
+            BoardEdge {
+                id: "e4".into(),
+                from: "a".into(),
+                to: "ghost".into(),
+            },
         ];
         board.tree_tile.root_id = Some("ghost".into());
         let clean = sanitize_board(board, &ids(&["a", "b", "c"]));
@@ -436,7 +465,11 @@ mod tests {
     #[test]
     fn remove_note_reparents_children_and_cleans_edges() {
         let mut board = board_with_nodes(&[("a", None), ("b", Some("a")), ("c", Some("b"))]);
-        board.edges.push(BoardEdge { id: "e1".into(), from: "b".into(), to: "c".into() });
+        board.edges.push(BoardEdge {
+            id: "e1".into(),
+            from: "b".into(),
+            to: "c".into(),
+        });
         board.tree_tile.root_id = Some("b".into());
         remove_note_from_board(&mut board, "b");
         assert!(!board.nodes.contains_key("b"));
@@ -447,7 +480,8 @@ mod tests {
 
     #[test]
     fn cycle_detection() {
-        let board = board_with_nodes(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("d", None)]);
+        let board =
+            board_with_nodes(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("d", None)]);
         assert!(would_create_cycle(&board, "a", "c")); // a 挂到后代 c 下：成环
         assert!(!would_create_cycle(&board, "c", "a"));
         assert!(would_create_cycle(&board, "a", "c"));
@@ -458,8 +492,18 @@ mod tests {
 
     #[test]
     fn merge_reparents_children_and_rewrites_edges() {
-        let mut board = board_with_nodes(&[("a", None), ("s", Some("a")), ("c", Some("s")), ("d", None), ("t", None)]);
-        board.edges.push(BoardEdge { id: "e1".into(), from: "s".into(), to: "d".into() });
+        let mut board = board_with_nodes(&[
+            ("a", None),
+            ("s", Some("a")),
+            ("c", Some("s")),
+            ("d", None),
+            ("t", None),
+        ]);
+        board.edges.push(BoardEdge {
+            id: "e1".into(),
+            from: "s".into(),
+            to: "d".into(),
+        });
         board.tree_tile.root_id = Some("s".into());
         merge_nodes_in_board(&mut board, "s", "t");
         assert!(!board.nodes.contains_key("s"));

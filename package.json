@@ -2,6 +2,9 @@
   "name": "sujian",
   "private": true,
   "version": "0.1.0",
+  "description": "素笺 — 轻量、简洁、低占用的本地优先桌面便签工具（Tauri 2 + React + TypeScript）",
+  "license": "MIT",
+  "author": "19642",
   "type": "module",
   "scripts": {
     "dev": "vite",

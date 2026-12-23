@@ -1,7 +1,7 @@
 //! 应用设置与磁贴窗口布局的持久化（纯文件逻辑，不依赖 Tauri）。
 
-use crate::error::AppError;
 use crate::atomic::write_bytes_atomic;
+use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -123,7 +123,11 @@ pub fn load_tile_layout(data_dir: &Path) -> TileLayout {
     read_json::<TileLayout>(&data_dir.join(TILES_FILE))
 }
 
-pub fn save_tile_bounds(data_dir: &Path, note_id: &str, bounds: TileBounds) -> Result<(), AppError> {
+pub fn save_tile_bounds(
+    data_dir: &Path,
+    note_id: &str,
+    bounds: TileBounds,
+) -> Result<(), AppError> {
     let mut layout = load_tile_layout(data_dir);
     layout.insert(note_id.to_string(), bounds);
     fs::create_dir_all(data_dir)?;

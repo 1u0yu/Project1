@@ -35,7 +35,7 @@
 ### 3.1 目录
 
 ```text
-Project_0/
+sujian/
 ├── index.html                     前端入口
 ├── package.json / tsconfig.json / vite.config.ts
 ├── src/                           前端（React + TS）

@@ -155,12 +155,6 @@ impl AppState {
             .and_then(|store| store.get(note_id).ok())
             .and_then(|note| note.group_id)
     }
-
-    fn valid_ids_for_group(&self, group: Option<&str>) -> HashSet<String> {
-        self.store()
-            .map(|store| valid_ids_for(&store, group))
-            .unwrap_or_default()
-    }
 }
 
 /// 分组脑图在内存 map 与磁盘文件中的 key：空串表示未分组。
@@ -305,7 +299,12 @@ fn notes_save(
 }
 
 #[tauri::command]
-fn notes_delete(app: AppHandle, state: State<AppState>, id: String, source: Option<String>) -> Result<(), AppError> {
+fn notes_delete(
+    app: AppHandle,
+    state: State<AppState>,
+    id: String,
+    source: Option<String>,
+) -> Result<(), AppError> {
     state.store()?.delete(&id)?;
     desktop::close_tile_window(&app, &id);
     remove_note_from_board_and_emit(&app, &state, &id)?;
@@ -321,7 +320,11 @@ fn notes_trash_list(state: State<AppState>) -> Result<Vec<TrashItem>, AppError> 
 }
 
 #[tauri::command]
-fn notes_trash_restore(app: AppHandle, state: State<AppState>, trash_id: String) -> Result<NoteMeta, AppError> {
+fn notes_trash_restore(
+    app: AppHandle,
+    state: State<AppState>,
+    trash_id: String,
+) -> Result<NoteMeta, AppError> {
     let meta = state.store()?.trash_restore(&trash_id)?;
     emit_changed(&app, &meta.id, "created", None);
     Ok(meta)
@@ -333,7 +336,11 @@ fn notes_trash_empty(state: State<AppState>) -> Result<(), AppError> {
 }
 
 /// 便签删除或合并后，从 board 里移除节点并落盘、广播。
-fn remove_note_from_board_and_emit(app: &AppHandle, state: &State<AppState>, id: &str) -> Result<(), AppError> {
+fn remove_note_from_board_and_emit(
+    app: &AppHandle,
+    state: &State<AppState>,
+    id: &str,
+) -> Result<(), AppError> {
     let data_dir = state.current_data_dir()?;
     let changed = {
         let mut map = state
@@ -410,15 +417,26 @@ fn notes_search(state: State<AppState>, query: String) -> Result<Vec<String>, Ap
 }
 
 #[tauri::command]
-fn notes_import_markdown(app: AppHandle, state: State<AppState>, path: String, source: Option<String>) -> Result<Note, AppError> {
+fn notes_import_markdown(
+    app: AppHandle,
+    state: State<AppState>,
+    path: String,
+    source: Option<String>,
+) -> Result<Note, AppError> {
     let note = state.store()?.import_markdown(&PathBuf::from(path))?;
     emit_changed(&app, &note.id, "created", source.as_deref());
     Ok(note)
 }
 
 #[tauri::command]
-fn notes_export_markdown(state: State<AppState>, id: String, dest_path: String) -> Result<(), AppError> {
-    state.store()?.export_markdown(&id, &PathBuf::from(dest_path))
+fn notes_export_markdown(
+    state: State<AppState>,
+    id: String,
+    dest_path: String,
+) -> Result<(), AppError> {
+    state
+        .store()?
+        .export_markdown(&id, &PathBuf::from(dest_path))
 }
 
 // ---------- 图片命令 ----------
@@ -426,7 +444,10 @@ fn notes_export_markdown(state: State<AppState>, id: String, dest_path: String) 
 /// 前端以 raw payload 直传图片字节（noteId / 扩展名走 headers），
 /// 避免二进制经 JSON 序列化带来的内存与耗时开销。
 #[tauri::command]
-fn notes_save_image_bytes(request: tauri::ipc::Request<'_>, state: State<AppState>) -> Result<String, AppError> {
+fn notes_save_image_bytes(
+    request: tauri::ipc::Request<'_>,
+    state: State<AppState>,
+) -> Result<String, AppError> {
     let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
         return Err(AppError::new("badPayload", "图片数据必须以二进制形式提交"));
     };
@@ -445,8 +466,14 @@ fn notes_save_image_bytes(request: tauri::ipc::Request<'_>, state: State<AppStat
 
 /// 从本地文件路径拷贝图片（本地选图、拖入文件时使用）。
 #[tauri::command]
-fn notes_import_image(state: State<AppState>, note_id: String, source_path: String) -> Result<String, AppError> {
-    state.store()?.import_image(&note_id, &PathBuf::from(source_path))
+fn notes_import_image(
+    state: State<AppState>,
+    note_id: String,
+    source_path: String,
+) -> Result<String, AppError> {
+    state
+        .store()?
+        .import_image(&note_id, &PathBuf::from(source_path))
 }
 
 // ---------- 脑图 board 命令（按分组隔离：group 为 None 表示未分组） ----------
@@ -517,7 +544,11 @@ fn groups_list(state: State<AppState>) -> Result<Vec<groups::Group>, AppError> {
 }
 
 #[tauri::command]
-fn groups_create(app: AppHandle, state: State<AppState>, name: String) -> Result<groups::Group, AppError> {
+fn groups_create(
+    app: AppHandle,
+    state: State<AppState>,
+    name: String,
+) -> Result<groups::Group, AppError> {
     let data_dir = state.current_data_dir()?;
     let mut list = groups::load_groups(&data_dir);
     let group = groups::new_group(&name)?;
@@ -531,11 +562,19 @@ fn groups_create(app: AppHandle, state: State<AppState>, name: String) -> Result
 }
 
 #[tauri::command]
-fn groups_rename(app: AppHandle, state: State<AppState>, id: String, name: String) -> Result<groups::Group, AppError> {
+fn groups_rename(
+    app: AppHandle,
+    state: State<AppState>,
+    id: String,
+    name: String,
+) -> Result<groups::Group, AppError> {
     let data_dir = state.current_data_dir()?;
     let mut list = groups::load_groups(&data_dir);
     let name = groups::normalize_group_name(&name)?;
-    if list.iter().any(|existing| existing.id != id && existing.name == name) {
+    if list
+        .iter()
+        .any(|existing| existing.id != id && existing.name == name)
+    {
         return Err(AppError::new("group", "已存在同名分组"));
     }
     let Some(group) = list.iter_mut().find(|group| group.id == id) else {
@@ -589,7 +628,6 @@ fn groups_delete(app: AppHandle, state: State<AppState>, id: String) -> Result<(
 }
 
 // ---------- 设置命令 ----------
-
 
 #[tauri::command]
 fn settings_get(state: State<AppState>) -> Result<Settings, AppError> {
@@ -672,7 +710,11 @@ async fn settings_set(
 
 /// 切换数据目录：`target` 为 None 表示使用默认目录。
 /// 默认目录 → 新目录或新目录 → 默认目录时，会把当前数据复制过去（不删除源数据）。
-fn switch_data_dir(app: &AppHandle, state: &AppState, target: &Option<String>) -> Result<(), AppError> {
+fn switch_data_dir(
+    app: &AppHandle,
+    state: &AppState,
+    target: &Option<String>,
+) -> Result<(), AppError> {
     let default_dir = state.default_data_dir.clone();
     let current_dir = state.current_data_dir()?;
     let next_dir: PathBuf = match target {
@@ -747,7 +789,12 @@ async fn open_tile_window(app: AppHandle, note_id: String) -> Result<(), AppErro
 
 /// 从主窗口/脑图把便签拖出到桌面时调用：在鼠标所在屏幕位置创建磁贴窗口（x/y 为物理像素）。
 #[tauri::command]
-async fn open_tile_window_at(app: AppHandle, note_id: String, x: f64, y: f64) -> Result<(), AppError> {
+async fn open_tile_window_at(
+    app: AppHandle,
+    note_id: String,
+    x: f64,
+    y: f64,
+) -> Result<(), AppError> {
     desktop::open_tile_window_at(&app, &note_id, x, y)
 }
 
@@ -766,7 +813,11 @@ fn close_tree_tile(app: AppHandle) -> Result<(), AppError> {
 
 /// 快捷便签/桌面磁贴里点「在脑图中打开」：显示主窗口并切到该便签所在分组的脑图、聚焦该便签。
 #[tauri::command]
-fn open_board_view(app: AppHandle, state: State<AppState>, note_id: Option<String>) -> Result<(), AppError> {
+fn open_board_view(
+    app: AppHandle,
+    state: State<AppState>,
+    note_id: Option<String>,
+) -> Result<(), AppError> {
     desktop::show_main_window(&app);
     match note_id.as_deref().filter(|id| !id.is_empty()) {
         Some(note_id) => focus_note_in_board(app, state, note_id.to_string()),
@@ -779,7 +830,11 @@ fn open_board_view(app: AppHandle, state: State<AppState>, note_id: Option<Strin
 
 /// 迷你树磁贴里双击节点：显示主窗口并通知它切到该便签所在分组的脑图、聚焦该便签。
 #[tauri::command]
-fn focus_note_in_board(app: AppHandle, state: State<AppState>, note_id: String) -> Result<(), AppError> {
+fn focus_note_in_board(
+    app: AppHandle,
+    state: State<AppState>,
+    note_id: String,
+) -> Result<(), AppError> {
     desktop::show_main_window(&app);
     let group = state.note_group(&note_id);
     #[derive(Clone, serde::Serialize)]
@@ -794,7 +849,13 @@ fn focus_note_in_board(app: AppHandle, state: State<AppState>, note_id: String) 
 
 /// 迷你树磁贴折叠/展开节点：直接改 board 对应节点并广播（供磁贴写回，避免整 board 覆盖）。
 #[tauri::command]
-fn board_set_collapsed(app: AppHandle, state: State<AppState>, note_id: String, collapsed: bool, source: Option<String>) -> Result<(), AppError> {
+fn board_set_collapsed(
+    app: AppHandle,
+    state: State<AppState>,
+    note_id: String,
+    collapsed: bool,
+    source: Option<String>,
+) -> Result<(), AppError> {
     let data_dir = state.current_data_dir()?;
     let mut map = state
         .boards
@@ -834,7 +895,11 @@ fn tree_tile_get(state: State<AppState>) -> Result<Option<TreeTileState>, AppErr
     for (key, board) in map.iter() {
         if board.tree_tile.root_id.is_some() {
             best = Some(TreeTileState {
-                group: if key.is_empty() { None } else { Some(key.clone()) },
+                group: if key.is_empty() {
+                    None
+                } else {
+                    Some(key.clone())
+                },
                 board: board.clone(),
             });
             break;

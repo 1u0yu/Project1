@@ -2,11 +2,11 @@
 
 use crate::board;
 use crate::error::AppError;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::settings::{self, TileBounds};
 use crate::shortcut::{self, Key};
 use crate::AppState;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -64,7 +64,10 @@ fn setup_tray(app: &App) -> tauri::Result<()> {
     let quick_item = MenuItem::with_id(app, "tray-quick", "新建快捷便签", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &board_item, &quick_item, &separator, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &board_item, &quick_item, &separator, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("素笺")
@@ -200,7 +203,11 @@ pub fn open_tile_window_at(app: &AppHandle, note_id: &str, x: f64, y: f64) -> Re
     open_tile_window_impl(app, note_id, Some((x, y)))
 }
 
-fn open_tile_window_impl(app: &AppHandle, note_id: &str, at: Option<(f64, f64)>) -> Result<(), AppError> {
+fn open_tile_window_impl(
+    app: &AppHandle,
+    note_id: &str,
+    at: Option<(f64, f64)>,
+) -> Result<(), AppError> {
     let label = format!("{TILE_PREFIX}{note_id}");
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.show();
@@ -408,17 +415,18 @@ pub fn open_tree_tile(app: &AppHandle, root_id: &str) -> Result<(), AppError> {
 
     let data_dir = current_data_dir(app);
     let layout = settings::load_tile_layout(&data_dir);
-    let window = WebviewWindowBuilder::new(app, TREE_TILE_LABEL, WebviewUrl::App("index.html".into()))
-        .title("素笺 · 分支磁贴")
-        .inner_size(TREE_TILE_DEFAULT_WIDTH, TREE_TILE_DEFAULT_HEIGHT)
-        .min_inner_size(TREE_TILE_MIN_WIDTH, TREE_TILE_MIN_HEIGHT)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(true)
-        .shadow(false)
-        .visible(false)
-        .build()?;
+    let window =
+        WebviewWindowBuilder::new(app, TREE_TILE_LABEL, WebviewUrl::App("index.html".into()))
+            .title("素笺 · 分支磁贴")
+            .inner_size(TREE_TILE_DEFAULT_WIDTH, TREE_TILE_DEFAULT_HEIGHT)
+            .min_inner_size(TREE_TILE_MIN_WIDTH, TREE_TILE_MIN_HEIGHT)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(true)
+            .shadow(false)
+            .visible(false)
+            .build()?;
     match layout.get(TREE_TILE_KEY) {
         Some(bounds) => {
             let _ = window.set_position(LogicalPosition::<f64>::new(bounds.x, bounds.y));
@@ -563,9 +571,12 @@ pub fn apply_shortcut(app: &AppHandle, value: &str) -> Result<(), AppError> {
         .ok_or_else(|| AppError::new("shortcut", "快捷键格式无效，请使用如 Ctrl+Space 的写法"))?;
     let tauri_shortcut = to_tauri_shortcut(spec)
         .ok_or_else(|| AppError::new("shortcut", "快捷键包含不支持的按键"))?;
-    manager
-        .register(tauri_shortcut)
-        .map_err(|err| AppError::new("shortcut", format!("快捷键注册失败（可能被其他程序占用）：{err}")))
+    manager.register(tauri_shortcut).map_err(|err| {
+        AppError::new(
+            "shortcut",
+            format!("快捷键注册失败（可能被其他程序占用）：{err}"),
+        )
+    })
 }
 
 fn to_tauri_shortcut(spec: shortcut::ShortcutSpec) -> Option<Shortcut> {

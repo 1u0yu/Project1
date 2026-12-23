@@ -9,8 +9,8 @@
 //!
 //! 本模块不依赖 Tauri（只用到 tauri::AppError 同构的错误类型），可用 `cargo test` 直接测试。
 
-use crate::error::AppError;
 use crate::atomic::write_bytes_atomic;
+use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,9 @@ static WRITE_GUARD: Mutex<()> = Mutex::new(());
 
 /// 取得便签写操作的全局锁（锁中毒时恢复，而不是让后续所有保存都失败）。
 pub(crate) fn lock_writes() -> MutexGuard<'static, ()> {
-    WRITE_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    WRITE_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 迁移时不应带到新目录的条目：设置文件、回收站、损坏隔离区，以及迁移自身的临时目录。
@@ -164,14 +166,7 @@ fn merge_stage_into_target(
             children.push(entry.file_name());
         }
         for child in children {
-            merge_stage_into_target(
-                staging,
-                target,
-                backup,
-                &rel.join(child),
-                placed,
-                backed_up,
-            )?;
+            merge_stage_into_target(staging, target, backup, &rel.join(child), placed, backed_up)?;
         }
         return Ok(());
     }
@@ -327,7 +322,7 @@ pub fn make_preview(content: &str) -> String {
 /// 去掉行首的标题/引用/列表标记，以及行内的图片、链接、强调语法。
 fn strip_inline_markdown(line: &str) -> String {
     let mut text = line
-        .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*' | '+' | ' '))
+        .trim_start_matches(['#', '>', '-', '*', '+', ' '])
         .trim();
     // 有序列表前缀 "1. "
     let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -517,7 +512,10 @@ impl NoteStore {
             };
             let hit = note.title.to_lowercase().contains(&needle)
                 || note.content.to_lowercase().contains(&needle)
-                || note.tags.iter().any(|tag| tag.to_lowercase().contains(&needle));
+                || note
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&needle));
             if hit {
                 ids.push(note.id);
             }
@@ -549,7 +547,11 @@ impl NoteStore {
     }
 
     /// 把一组便签改挂到指定分组（None 表示移出分组）。删除分组时调用。
-    pub fn set_group_for_notes(&self, ids: &[String], group_id: Option<&str>) -> Result<(), AppError> {
+    pub fn set_group_for_notes(
+        &self,
+        ids: &[String],
+        group_id: Option<&str>,
+    ) -> Result<(), AppError> {
         let _guard = lock_writes();
         for id in ids {
             let Ok(mut note) = self.get(id) else {
@@ -617,7 +619,8 @@ impl NoteStore {
         let mut target = self.get(target_id)?;
 
         let source_prefix = format!("{}/{}/", ASSETS_DIR, safe_id(source_id));
-        let rewritten = self.copy_source_assets(&source_id, &target_id, &source.content, &source_prefix)?;
+        let rewritten =
+            self.copy_source_assets(source_id, target_id, &source.content, &source_prefix)?;
 
         // 合并标签（去重）
         for tag in source.tags {
@@ -768,7 +771,7 @@ impl NoteStore {
                 deleted_at,
             });
         }
-        items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        items.sort_by_key(|a| std::cmp::Reverse(a.deleted_at));
         Ok(items)
     }
 
@@ -861,13 +864,24 @@ impl NoteStore {
     }
 
     /// 保存图片字节到 `assets/<note-id>/<uuid>.<ext>`，返回 Markdown 可用的相对路径。
-    pub fn save_image_bytes(&self, note_id: &str, bytes: &[u8], ext: &str) -> Result<String, AppError> {
+    pub fn save_image_bytes(
+        &self,
+        note_id: &str,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<String, AppError> {
         let _guard = lock_writes();
         self.save_image_bytes_locked(note_id, bytes, ext)
     }
 
-    fn save_image_bytes_locked(&self, note_id: &str, bytes: &[u8], ext: &str) -> Result<String, AppError> {
-        let ext = normalize_image_ext(ext).ok_or_else(|| AppError::new("image", "不支持的图片格式"))?;
+    fn save_image_bytes_locked(
+        &self,
+        note_id: &str,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<String, AppError> {
+        let ext =
+            normalize_image_ext(ext).ok_or_else(|| AppError::new("image", "不支持的图片格式"))?;
         if bytes.is_empty() {
             return Err(AppError::new("image", "图片内容为空"));
         }
@@ -960,10 +974,7 @@ impl NoteStore {
                 && !src_part.starts_with("assets/");
             let new_src = if is_local && !src_part.is_empty() {
                 let candidate = base_dir.join(src_part);
-                match self.import_image_locked(note_id, &candidate) {
-                    Ok(rel) => Some(rel),
-                    Err(_) => None,
-                }
+                self.import_image_locked(note_id, &candidate).ok()
             } else {
                 None
             };
@@ -1026,8 +1037,8 @@ impl NoteStore {
             let raw_src = after_bracket[1..end_paren].trim().trim_matches(['<', '>']);
             let (src_part, title_part) = split_src_title(raw_src);
             let mut exported = None;
-            if let Some(file_name) = src_part
-                .strip_prefix(&format!("{ASSETS_DIR}/{}/", safe_id(id)))
+            if let Some(file_name) =
+                src_part.strip_prefix(&format!("{ASSETS_DIR}/{}/", safe_id(id)))
             {
                 if !file_name.contains('/') && !file_name.contains('\\') {
                     let source_file = note_assets.join(file_name);
@@ -1142,10 +1153,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_store(name: &str) -> (NoteStore, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "sujian-store-{name}-{}",
-            Uuid::new_v4().simple()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sujian-store-{name}-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         (NoteStore::new(&dir), dir)
     }
@@ -1194,11 +1203,23 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let c = store.create().unwrap();
         store
-            .save(&a.id, NotePatch { pinned: Some(true), ..Default::default() })
+            .save(
+                &a.id,
+                NotePatch {
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         store
-            .save(&b.id, NotePatch { title: Some("后更新".into()), ..Default::default() })
+            .save(
+                &b.id,
+                NotePatch {
+                    title: Some("后更新".into()),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let list = store.list().unwrap();
         assert_eq!(list[0].id, a.id, "置顶的排最前");
@@ -1211,7 +1232,9 @@ mod tests {
     fn save_image_and_delete_note_removes_assets() {
         let (store, dir) = temp_store("images");
         let note = store.create().unwrap();
-        let rel = store.save_image_bytes(&note.id, b"fake-png-bytes", "PNG").unwrap();
+        let rel = store
+            .save_image_bytes(&note.id, b"fake-png-bytes", "PNG")
+            .unwrap();
         assert!(rel.starts_with(&format!("assets/{}/", note.id)));
         assert!(rel.ends_with(".png"));
         let abs = dir.join(&rel);
@@ -1280,10 +1303,16 @@ mod tests {
         let note = store.import_markdown(&md).unwrap();
         assert_eq!(note.title, "我的笔记");
         let expected_prefix = format!("![图一](assets/{}/", note.id);
-        assert!(note.content.contains(&expected_prefix), "content={}", note.content);
+        assert!(
+            note.content.contains(&expected_prefix),
+            "content={}",
+            note.content
+        );
         assert!(note.content.contains("![远程](https://example.com/x.png)"));
         assert!(note.content.contains("![缺失](pics/missing.png)"));
-        let copied: Vec<_> = fs::read_dir(store.note_assets_dir(&note.id)).unwrap().collect();
+        let copied: Vec<_> = fs::read_dir(store.note_assets_dir(&note.id))
+            .unwrap()
+            .collect();
         assert_eq!(copied.len(), 1);
         fs::remove_dir_all(dir).ok();
     }
@@ -1300,7 +1329,13 @@ mod tests {
             "正文\n![A]({rel_a} \"标题\")\n![B]({rel_b})\n![外](https://example.com/x.png)\n![他]({rel_other})\n"
         );
         store
-            .save(&note.id, NotePatch { content: Some(content), ..Default::default() })
+            .save(
+                &note.id,
+                NotePatch {
+                    content: Some(content),
+                    ..Default::default()
+                },
+            )
             .unwrap();
 
         let dest = dir.join("out/我的导出.md");
@@ -1379,12 +1414,22 @@ mod tests {
         let g2 = store.create().unwrap();
         assert_eq!(g1.group_id.as_deref(), Some("g1"));
         assert_eq!(g2.group_id, None);
-        assert_eq!(store.list().unwrap().iter().filter(|m| m.group_id.as_deref() == Some("g1")).count(), 1);
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|m| m.group_id.as_deref() == Some("g1"))
+                .count(),
+            1
+        );
         // 移动 g1 → 未分组
         let moved = store.set_note_group(&g1.id, None).unwrap();
         assert_eq!(moved.group_id, None);
         // 批量迁移
-        store.set_group_for_notes(&[g2.id.clone()], Some("g1")).unwrap();
+        store
+            .set_group_for_notes(std::slice::from_ref(&g2.id), Some("g1"))
+            .unwrap();
         assert_eq!(store.get(&g2.id).unwrap().group_id.as_deref(), Some("g1"));
         fs::remove_dir_all(dir).ok();
     }
@@ -1432,8 +1477,12 @@ mod tests {
         let (store, dir) = temp_store("merge");
         let source = store.create().unwrap();
         let target = store.create().unwrap();
-        let rel_s = store.save_image_bytes(&source.id, b"src-img", "png").unwrap();
-        let rel_t = store.save_image_bytes(&target.id, b"tgt-img", "png").unwrap();
+        let rel_s = store
+            .save_image_bytes(&source.id, b"src-img", "png")
+            .unwrap();
+        let rel_t = store
+            .save_image_bytes(&target.id, b"tgt-img", "png")
+            .unwrap();
         store
             .save(
                 &target.id,
@@ -1522,7 +1571,10 @@ mod tests {
                 Some(note.updated_at),
             )
             .unwrap();
-        assert!(first.updated_at > note.updated_at, "updatedAt must strictly increase");
+        assert!(
+            first.updated_at > note.updated_at,
+            "updatedAt must strictly increase"
+        );
 
         // 窗口 B 仍拿着旧版本号 → 拒绝保存，磁盘内容保持窗口 A 的版本
         let err = store
@@ -1550,7 +1602,10 @@ mod tests {
             )
             .unwrap();
         assert!(second.updated_at > first.updated_at);
-        assert_eq!(store.get(&note.id).unwrap().content, "窗口 B 重新打开后的修改");
+        assert_eq!(
+            store.get(&note.id).unwrap().content,
+            "窗口 B 重新打开后的修改"
+        );
 
         // 不传版本号（兼容旧调用）仍可直接保存
         store
@@ -1580,13 +1635,18 @@ mod tests {
                 },
             )
             .unwrap();
-        let rel = store.save_image_bytes(&note.id, &[1, 2, 3, 4], "png").unwrap();
+        let rel = store
+            .save_image_bytes(&note.id, &[1, 2, 3, 4], "png")
+            .unwrap();
         let image_path = dir.join(&rel);
         assert!(image_path.exists());
 
         store.delete(&note.id).unwrap();
         assert!(store.get(&note.id).is_err());
-        assert!(!image_path.exists(), "assets moved into trash together with the note");
+        assert!(
+            !image_path.exists(),
+            "assets moved into trash together with the note"
+        );
         let items = store.trash_list().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].note_id, note.id);
@@ -1604,7 +1664,10 @@ mod tests {
         assert!(store.trash_list().unwrap().is_empty());
         let restored = store.get(&note.id).unwrap();
         assert_eq!(restored.content, "带图片的正文");
-        assert!(dir.join(&rel).exists(), "image restored under the same relative path");
+        assert!(
+            dir.join(&rel).exists(),
+            "image restored under the same relative path"
+        );
 
         // 合并删除的 source 不进入回收站
         let a = store.create().unwrap();
@@ -1634,7 +1697,10 @@ mod tests {
 
         let mut quarantined = store.quarantine_corrupt();
         quarantined.sort();
-        assert_eq!(quarantined, vec!["broken.json".to_string(), "truncated.json".to_string()]);
+        assert_eq!(
+            quarantined,
+            vec!["broken.json".to_string(), "truncated.json".to_string()]
+        );
         assert!(!notes.join("broken.json").exists());
         assert!(!notes.join("truncated.json").exists());
         assert!(store.notes_dir().join(format!("{}.json", good.id)).exists());
@@ -1661,20 +1727,46 @@ mod tests {
             .unwrap();
         let rel = store.save_image_bytes(&note.id, &[9, 9], "png").unwrap();
         fs::create_dir_all(from.join(crate::board::BOARDS_DIR)).unwrap();
-        fs::write(from.join(crate::board::BOARDS_DIR).join("g1.json"), "src-board").unwrap();
+        fs::write(
+            from.join(crate::board::BOARDS_DIR).join("g1.json"),
+            "src-board",
+        )
+        .unwrap();
         fs::create_dir_all(from.join(TRASH_DIR)).unwrap();
         fs::write(from.join(TRASH_DIR).join("old"), "trash").unwrap();
         fs::create_dir_all(from.join(CORRUPT_DIR)).unwrap();
         fs::write(from.join(CORRUPT_DIR).join("old"), "corrupt").unwrap();
-        fs::write(from.join(crate::settings::SETTINGS_FILE), r#"{"source":true}"#).unwrap();
+        fs::write(
+            from.join(crate::settings::SETTINGS_FILE),
+            r#"{"source":true}"#,
+        )
+        .unwrap();
 
-        let to = from.join("..").join(format!("sujian-migrate-dst-{}", Uuid::new_v4().simple()));
+        let to = from
+            .join("..")
+            .join(format!("sujian-migrate-dst-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(to.join("notes")).unwrap();
-        fs::write(to.join("notes").join(format!("{}.json", note.id)), "旧目录里的旧版本").unwrap();
-        fs::write(to.join("notes").join("target-only.json"), "只存在于目标目录").unwrap();
-        fs::write(to.join(crate::settings::SETTINGS_FILE), r#"{"target":true}"#).unwrap();
+        fs::write(
+            to.join("notes").join(format!("{}.json", note.id)),
+            "旧目录里的旧版本",
+        )
+        .unwrap();
+        fs::write(
+            to.join("notes").join("target-only.json"),
+            "只存在于目标目录",
+        )
+        .unwrap();
+        fs::write(
+            to.join(crate::settings::SETTINGS_FILE),
+            r#"{"target":true}"#,
+        )
+        .unwrap();
         fs::create_dir_all(to.join(crate::board::BOARDS_DIR)).unwrap();
-        fs::write(to.join(crate::board::BOARDS_DIR).join("keep.json"), "target-board").unwrap();
+        fs::write(
+            to.join(crate::board::BOARDS_DIR).join("keep.json"),
+            "target-board",
+        )
+        .unwrap();
 
         migrate_data_dir(&from, &to).unwrap();
 
@@ -1706,7 +1798,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|name| name.starts_with(".sujian-"))
             .collect();
-        assert!(leftovers.is_empty(), "unexpected leftover dirs: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover dirs: {leftovers:?}"
+        );
         // 源目录保持不变
         assert!(from.join(TRASH_DIR).exists());
         fs::remove_dir_all(&to).ok();

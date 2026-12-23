@@ -1,6 +1,24 @@
 # 素笺 Sujian
 
-轻量、简洁、低占用的跨平台桌面便签工具。基于 Tauri 2 + React + TypeScript 构建，支持 Markdown 编辑与预览、插入图片、托盘与全局快捷键、磁贴置顶小窗、深色模式、标签搜索、Markdown 导入导出，以及「便签捕获 + 脑图整理」双态自由组合。
+轻量、简洁、低占用的本地优先桌面便签工具。基于 Tauri 2 + React + TypeScript 构建，支持 Markdown 编辑与预览、插入图片、托盘与全局快捷键、磁贴置顶小窗、深色模式、标签搜索、Markdown 导入导出，以及「便签捕获 + 脑图整理」双态自由组合。
+
+所有数据都保存在本机，不联网、不上传。
+
+> A lightweight, local-first desktop sticky notes app built with Tauri 2 + React + TypeScript — Markdown live-preview editor, quick-capture windows (`Ctrl+Space`), editable desktop tiles, groups, and a free-form mind-map board. See [English](#english).
+
+## 截图
+
+| 主窗口 · 便签 | 主窗口 · 脑图 |
+| --- | --- |
+| ![主窗口 · 便签](docs/images/main-notes.png) | ![主窗口 · 脑图](docs/images/main-board.png) |
+
+| 快捷便签（可同时开多条） | 桌面磁贴（可切换编辑） |
+| --- | --- |
+| ![快捷便签](docs/images/quick-note.png) | ![桌面磁贴](docs/images/tile.png) |
+
+![主题色](docs/images/theme-colors.png)
+
+> 截图位于 `docs/images/`，录制说明见 [docs/images/README.md](docs/images/README.md)。
 
 ## 功能特点
 
@@ -28,6 +46,19 @@
 - **桌面迷你树磁贴**：全应用仅一个「分支磁贴」窗口（label `tile-tree`，不会为每张卡片开独立窗口），以可折叠树形列表展示某个分支；折叠态写回 `board.json` 并与主窗口脑图双向同步；双击节点在主窗口脑图中定位
 - **拓扑索引 `board.json`**：与便签正文分离，仅记录节点坐标、`parentId` 父子嵌套、`collapsed` 折叠态、自由连线 `edges`、`pinned` 桌面钉选（与桌面磁贴双向同步）和画布视口
 
+## 下载安装
+
+到 GitHub 仓库的 [Releases](../../releases) 页面下载最新版本：
+
+- **Windows 安装包**：`Sujian_x.y.z_x64-setup.exe`，双击安装（简体中文界面，按当前用户安装，无需管理员权限，会自动创建快捷方式并支持卸载）。
+- **Windows 免安装版**：`Sujian-x.y.z-win-x64-portable.zip`，解压后运行 `Sujian.exe`（请保留同目录的 `WebView2Loader.dll`）。
+
+如果系统缺少 WebView2 运行时（部分旧版 Windows 10），安装包内置的引导程序会自动联网安装。
+
+> 安装包目前未做代码签名，首次运行若出现 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+>
+> 目前主要验证的是 Windows 版本；macOS / Linux 可按下方「快速开始」自行构建。当前尚未提交 Linux / macOS 的预设安装包。
+
 ## 快速开始
 
 ### 环境要求
@@ -54,19 +85,19 @@ npm run test         # 前端单元测试（Vitest）
 
 ```bash
 cd src-tauri
-cargo test --lib                             # 后端单元测试（存储 / 设置 / 快捷键解析）
+cargo test --lib                             # 后端单元测试（存储 / 设置 / 快捷键解析等）
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-### 打包分发给别人
+### 打包与发布
 
-在 Windows 上直接执行 `npm run tauri build`，产物：
+在 Windows 本机执行 `npm run tauri build`，产物：
 
 - 安装包：`src-tauri/target/release/bundle/nsis/Sujian_0.1.0_x64-setup.exe`（NSIS，简体中文，按用户安装，无需管理员权限）
 - 免安装版：`src-tauri/target/release/sujian.exe`（与同目录的 `WebView2Loader.dll` 放在一起即可直接运行）
 
-把 `Sujian_0.1.0_x64-setup.exe` 发给对方双击安装即可；若对方系统没有 WebView2 运行时，安装包内置的引导程序会自动联网安装（`bundle.windows.webviewInstallMode = embedBootstrapper`）。安装包未签名，首次运行可能出现 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
+推送到 `v*` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`）时，GitHub Actions 的 [Release 工作流](.github/workflows/release.yml) 会自动构建并创建草稿 Release，可在 GitHub 上检查后手动发布。
 
 ### 默认快捷键
 
@@ -91,12 +122,14 @@ cargo fmt --check
 
 ```text
 <数据目录>/
-├── notes/<便签id>.json     每条便签一个文件（id、标题、正文、标签、置顶、时间戳）
+├── notes/<便签id>.json     每条便签一个文件（id、标题、正文、标签、置顶、分组、时间戳）
 ├── assets/<便签id>/        该便签的图片（uuid 命名）
 ├── trash/<时间戳>-<短id>/  回收站：note.json 与被删除的 assets/（可在侧栏底部恢复或清空）
 ├── corrupt/                启动时隔离的损坏便签文件（原样保留，供手工排查）
-├── board.json              脑图拓扑索引（节点坐标 / parentId / collapsed / edges / pinned / 视口）
-├── settings.json           主题、主题色（accent）、快捷键、关闭到托盘
+├── board.json              未分组的脑图拓扑索引（节点坐标 / parentId / collapsed / edges / pinned / 视口）
+├── boards/<groupId>.json   各分组的脑图拓扑索引
+├── groups.json             分组信息（id、名称、创建时间）
+├── settings.json           主题、主题色（accent）、快捷键、关闭到托盘等
 └── tiles.json              磁贴窗口的位置与大小（迷你树磁贴为 "tree" 键）
 ```
 
@@ -105,48 +138,88 @@ Markdown 正文里的图片以相对路径引用：`![alt](assets/<便签id>/<�
 ## 目录结构
 
 ```text
-Project_0/
+sujian/
 ├── index.html                 前端入口（含首帧主题脚本）
 ├── package.json / tsconfig.json / vite.config.ts
 ├── src/                       前端（React + TS）
 │   ├── main.tsx / App.tsx     入口；按窗口 label 挂载主窗口 / 快捷便签 / 磁贴
 │   ├── types.ts               与 Rust 端结构体对应的共享类型
 │   ├── pages/                 MainWindow、QuickNote、TileNote、TreeTileNote（迷你树磁贴）窗口页面
-│   ├── components/            Titlebar、NoteCard、SettingsPanel、Dialog、Toast、Icons
+│   ├── components/            Titlebar、NoteCard、SettingsPanel、Dialog、Toast、TrashDialog、Icons
 │   ├── features/
-│   │   ├── notes/             Tauri 命令封装、工具函数、保存合并
+│   │   ├── notes/             Tauri 命令封装、工具函数、保存合并、串行保存队列、拖到桌面
 │   │   ├── images/            插入图片（选图/粘贴）、原生文件拖放
 │   │   ├── editor/            CodeMirror 6 即时预览编辑器（懒加载）
 │   │   ├── markdown/          预览渲染、图片路径解析
 │   │   ├── board/             脑图画布（懒加载）：layout 纯计算、BoardWorkspace、EdgeLayer、BoardCard、EditorOverlay、useBoardState、useViewport、api、types、board.css
-│   │   └── settings/          主题与设置
+│   │   ├── groups/            分组命令封装
+│   │   └── settings/          主题、主题色、设置状态，以及窗口落盘握手（flushRegistry）
 │   └── styles/global.css      主题变量与全部样式（原生 CSS）
 ├── src-tauri/                 后端（Tauri 约定目录）
 │   ├── Cargo.toml / tauri.conf.json / capabilities/
 │   ├── icons/                 应用图标
 │   └── src/
 │       ├── main.rs / lib.rs   入口、状态、命令注册
-│       ├── store.rs           便签/图片/导入导出/合并存储（不依赖 Tauri，可单测）
-│       ├── board.rs           脑图拓扑索引 board.json 读写与清理/合并逻辑（不依赖 Tauri，可单测）
+│       ├── store.rs           便签/图片/回收站/导入导出/合并/迁移（不依赖 Tauri，可单测）
+│       ├── atomic.rs          原子写盘（临时文件 + fsync + rename）
+│       ├── board.rs           脑图拓扑索引 board.json / boards/<group>.json 读写与清理/合并逻辑（可单测）
+│       ├── groups.rs          分组元数据 groups.json
 │       ├── settings.rs        设置与磁贴布局持久化
 │       ├── shortcut.rs        全局快捷键字符串解析
 │       ├── desktop.rs         托盘、快捷键、各窗口创建与窗口事件
 │       └── error.rs           统一错误类型
 ├── tests/unit/                前端单元测试（Vitest）
-├── docs/requirements/         设计文档
-├── scripts/                   辅助脚本
-└── assets/                    应用图标源文件
+├── docs/
+│   ├── requirements/          设计与迭代文档
+│   └── images/                README 截图
+├── .github/                   CI / Release 工作流、Issue 模板、Dependabot
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+└── LICENSE
 ```
 
-## 约定
+## 开发约定
 
 - `src/` 只放生产代码；前端测试在 `tests/unit/`，后端单元测试内联在 `src-tauri/src/*.rs` 的 `#[cfg(test)]` 中。
-- 所有密钥、令牌、本地路径放在 `.env`，禁止写入 `config/` 或代码。
+- 样式用原生 CSS 变量（不引入 Tailwind / UI 库 / 状态库），图标为内联 SVG。
+- 性能优先：预览与编辑器等大模块按需懒加载，保存做防抖，Rust release 开启 LTO 与 `opt-level = "s"`。
+- 本项目不包含任何密钥或网络服务配置；应用数据全部保存在本机用户数据目录。
 - 构建产物写 `dist/` 或 `src-tauri/target/`，运行输出写 `output/`，都不要提交到 Git。
 - 新增目录或改变结构时，同步更新本 README 的目录结构。
 
 ## 开发流程
 
 1. 从 `main` 拉分支：`feature/<简述>` 或 `fix/<简述>`。
-2. 提交前运行测试与静态检查（`npm run test`、`npm run build`、`cargo test --lib`）。
-3. 通过 Pull Request 合并，并在 `CHANGELOG.md` 记录变更。
+2. 提交前运行测试与静态检查（`npm run test`、`npm run build`、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --lib`）。
+3. 通过 Pull Request 合并，并在 `CHANGELOG.md` 的 `[Unreleased]` 记录变更。
+
+更多细节见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 贡献
+
+欢迎提交 Issue 和 Pull Request！报 Bug 请使用 Issue 模板；安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
+
+## 致谢
+
+- [Achilng/floral-notepaper](https://github.com/Achilng/floral-notepaper)（花笺）—— 本项目的灵感来源，借鉴了其技术路线与视觉气质，未复制其代码。
+- [Tauri](https://tauri.app/)、[React](https://react.dev/)、[CodeMirror](https://codemirror.net/)、[remark](https://github.com/remarkjs)、[Vite](https://vite.dev/) 等优秀的开源项目。
+
+## License
+
+[MIT](LICENSE) © 2026 19642
+
+## English
+
+**Sujian** is a lightweight, local-first desktop sticky notes app built with Tauri 2, React and TypeScript. All data stays on your device.
+
+- Markdown editing with live preview (images render in place, Typora-style) and GFM support
+- Quick-capture note windows via a global shortcut (`Ctrl+Space`) — multiple can stay on the desktop at once
+- Pinned desktop tiles (draggable, resizable, preview/edit toggle) and a collapsible tree tile
+- Groups, each with its own notes list and free-form mind-map board (drag cards to nest, free links, merge)
+- Dark mode, six accent colors, tags and full-text search, import/export `.md` with images
+- Reliable storage: atomic writes, save conflict detection, trash bin, corrupt-file isolation
+
+Downloads are available in the repository's Releases page. See the [Chinese README](#素笺-sujian) above for build instructions, shortcuts and data paths.
+
+Licensed under the [MIT License](LICENSE).
