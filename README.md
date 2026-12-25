@@ -1,7 +1,7 @@
 # 素笺 Sujian
 
-[![CI](https://github.com/1u0yu/Sujian/actions/workflows/ci.yml/badge.svg)](https://github.com/1u0yu/Sujian/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/1u0yu/Sujian?display_name=tag&sort=semver)](https://github.com/1u0yu/Sujian/releases)
+[![CI](https://github.com/1u0yu/Sujian-notebook/actions/workflows/ci.yml/badge.svg)](https://github.com/1u0yu/Sujian-notebook/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/1u0yu/Sujian-notebook?display_name=tag&sort=semver)](https://github.com/1u0yu/Sujian-notebook/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
 
@@ -53,7 +53,7 @@
 
 ## 下载安装
 
-到 GitHub 仓库的 [Releases](https://github.com/1u0yu/Sujian/releases) 页面下载最新版本：
+到 GitHub 仓库的 [Releases](https://github.com/1u0yu/Sujian-notebook/releases) 页面下载最新版本：
 
 - **Windows 安装包**：`Sujian_x.y.z_x64-setup.exe`，双击安装（简体中文界面，按当前用户安装，无需管理员权限，会自动创建快捷方式并支持卸载）。
 - **Windows 免安装版**：`Sujian-x.y.z-win-x64-portable.zip`，解压后运行 `Sujian.exe`（请保留同目录的 `WebView2Loader.dll`）。
@@ -77,8 +77,8 @@
 ### 命令
 
 ```bash
-git clone https://github.com/1u0yu/Sujian.git
-cd Sujian
+git clone https://github.com/1u0yu/Sujian-notebook.git
+cd Sujian-notebook
 
 npm install          # 安装前端依赖（首次会下载 Tauri CLI）
 
@@ -229,6 +229,6 @@ sujian/
 - Dark mode, six accent colors, tags and full-text search, import/export `.md` with images
 - Reliable storage: atomic writes, save conflict detection, trash bin, corrupt-file isolation
 
-Downloads are available in the repository's [Releases](https://github.com/1u0yu/Sujian/releases) page. See the [Chinese README](#素笺-sujian) above for build instructions, shortcuts and data paths.
+Downloads are available in the repository's [Releases](https://github.com/1u0yu/Sujian-notebook/releases) page. See the [Chinese README](#素笺-sujian) above for build instructions, shortcuts and data paths.
 
 Licensed under the [MIT License](LICENSE).
