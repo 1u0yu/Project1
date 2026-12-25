@@ -17,12 +17,16 @@ jobs:
         include:
           - platform: windows-latest
             args: "--bundles nsis"
+            cacheKey: windows-x64
           - platform: ubuntu-22.04
             args: "--bundles deb,appimage"
+            cacheKey: linux-x64
           - platform: macos-latest
             args: "--target aarch64-apple-darwin --bundles app,dmg"
+            cacheKey: macos-arm64
           - platform: macos-latest
             args: "--target x86_64-apple-darwin --bundles app,dmg"
+            cacheKey: macos-x64
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -47,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          key: ${{ matrix.platform }}-${{ matrix.args }}
+          key: ${{ matrix.cacheKey }}
 
       - name: 安装依赖
         run: npm ci
@@ -62,7 +66,7 @@ jobs:
           releaseBody: |
             详细变更见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)。
 
-            Windows 安装包（`Sujian_*_x64-setup.exe`）与免安装版（`Sujian-*-win-x64-portable.zip`）可直接下载使用。
+            Windows 安装包（`Sujian_*_x64-setup.exe`）、Linux 包（`.deb` / `.AppImage`）与 macOS 包（`.dmg`）由本工作流自动构建。免安装版（`Sujian-*-win-x64-portable.zip`）由维护者手动上传到本 Release。
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
