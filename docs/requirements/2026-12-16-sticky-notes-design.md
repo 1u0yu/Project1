@@ -2,7 +2,7 @@
 
 - 日期：2026-12-16
 - 状态：已实现（见文末「实现备注」）
-- 参考项目：[Achilng/floral-notepaper](https://github.com/Achilng/floral-notepaper)（花笺，仅借鉴其技术路线与视觉气质，不复制其代码）
+- 参考项目：[Achilng/floral-notepaper](https://github.com/Achilng/floral-notepaper)（花笺，仅借鉴其技术路线与视觉气质，不复制其代码）；[themiskang/margin-study](https://github.com/themiskang/margin-study)（MarginStudy，脑图与卡片化整理思路的参考）
 
 ## 1. 目标与范围
 

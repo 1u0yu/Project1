@@ -13,15 +13,15 @@
 
 ## 截图
 
-| 主窗口 · 便签 | 主窗口 · 脑图 |
+| 主窗口 · 便签（深色） | 主窗口 · 脑图（深色） |
 | --- | --- |
 | ![主窗口 · 便签](docs/images/main-notes.png) | ![主窗口 · 脑图](docs/images/main-board.png) |
 
-| 快捷便签（可同时开多条） | 桌面磁贴（可切换编辑） |
+| 快捷便签（可同时开多条） | 主窗口 · 浅色模式 |
 | --- | --- |
-| ![快捷便签](docs/images/quick-note.png) | ![桌面磁贴](docs/images/tile.png) |
+| ![快捷便签](docs/images/quick-note.png) | ![主窗口 · 浅色模式](docs/images/light-mode.png) |
 
-![主题色](docs/images/theme-colors.png)
+![主题色设置](docs/images/theme-colors.png)
 
 > 截图位于 `docs/images/`，录制说明见 [docs/images/README.md](docs/images/README.md)。
 
@@ -211,6 +211,7 @@ sujian/
 ## 致谢
 
 - [Achilng/floral-notepaper](https://github.com/Achilng/floral-notepaper)（花笺）—— 本项目的灵感来源，借鉴了其技术路线与视觉气质，未复制其代码。
+- [themiskang/margin-study](https://github.com/themiskang/margin-study)（MarginStudy）—— 脑图与卡片化整理思路的参考之一，同样未复制其代码。
 - [Tauri](https://tauri.app/)、[React](https://react.dev/)、[CodeMirror](https://codemirror.net/)、[remark](https://github.com/remarkjs)、[Vite](https://vite.dev/) 等优秀的开源项目。
 
 ## License

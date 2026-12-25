@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+- 设置面板精简：移除主题色、存储位置、快捷键、最小化到托盘下的冗长说明文字；快捷键输入改为直接按下组合键录制（点击输入框后按下如 `Ctrl+Alt+K` 即填入，Esc 退出录制，Backspace / Delete 清空），新增 `src/features/settings/shortcut.ts` 与 `tests/unit/shortcut.test.ts`
+- 脑图卡片连线把手：由被卡片裁剪的圆形「＋」改为悬停 / 选中时从卡片右侧滑出的蓝色半圆按钮，修复「＋」只显示一半的问题；移除画布底部常驻的玩法说明文字
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

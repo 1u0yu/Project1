@@ -1327,6 +1327,14 @@ button:focus-visible {
 .text-input:focus {
   border-color: var(--accent);
 }
+.shortcut-input {
+  cursor: pointer;
+}
+.shortcut-input.recording {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  cursor: default;
+}
 .switch-row {
   display: flex;
   align-items: center;

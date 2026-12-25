@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { Settings, ThemeOption } from "../types";
 import { getDataDir, getDefaultDataDir } from "../features/notes/api";
 import { ACCENT_OPTIONS, resolveAccent } from "../features/settings/theme";
+import { eventToShortcut, MODIFIER_KEYS, modifierLabels } from "../features/settings/shortcut";
 import { IconCheck, IconClose, IconMonitor, IconMoon, IconSettings, IconSun } from "./Icons";
 
 interface SettingsPanelProps {
@@ -21,6 +23,8 @@ const THEME_OPTIONS: { value: ThemeOption; label: string; icon: typeof IconSun }
 export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProps) {
   const [shortcutDraft, setShortcutDraft] = useState(settings?.shortcut ?? "");
   const [shortcutBusy, setShortcutBusy] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordingHint, setRecordingHint] = useState("");
   const [currentDir, setCurrentDir] = useState("");
   const [defaultDir, setDefaultDir] = useState("");
   const [dirBusy, setDirBusy] = useState(false);
@@ -49,7 +53,10 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key !== "Escape") return;
+      const target = event.target as HTMLElement | null;
+      if (target?.classList.contains("shortcut-input")) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -67,6 +74,30 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
       await onUpdate({ shortcut: shortcutDraft.trim() });
     } finally {
       setShortcutBusy(false);
+    }
+  }
+
+  function handleShortcutKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      event.currentTarget.blur();
+      return;
+    }
+    if (MODIFIER_KEYS.includes(event.key)) {
+      const mods = modifierLabels(event.nativeEvent);
+      setRecordingHint(mods.length ? `${mods.join("+")}+` : "");
+      return;
+    }
+    if ((event.key === "Backspace" || event.key === "Delete") && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      setShortcutDraft("");
+      setRecordingHint("");
+      return;
+    }
+    const combos = eventToShortcut(event.nativeEvent);
+    if (combos) {
+      setShortcutDraft(combos);
+      setRecordingHint(combos);
     }
   }
 
@@ -159,9 +190,6 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
                 );
               })}
             </div>
-            <div className="settings-desc">
-              改变按钮、选中态与高亮的强调色，浅色 / 深色下各自适配。默认「海蓝」，原来的「松绿」仍可选择。
-            </div>
           </div>
 
           <div className="settings-field">
@@ -179,11 +207,6 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
                 </button>
               </div>
             </div>
-            <div className="settings-desc">
-              {isCustom
-                ? "正在使用自定义目录。切换目录时会把当前便签与图片一并复制过去，原目录内容保留不删除。"
-                : "当前为默认目录（应用数据目录）。可更改为任意文件夹，方便同步或备份。"}
-            </div>
             {isCustom && (
               <div>
                 <button className="link-btn" onClick={() => void resetDataDir()} disabled={dirBusy}>
@@ -197,17 +220,28 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
           </div>
 
           <div className="settings-field">
-            <div className="settings-label">呼出快捷便签的全局快捷键</div>
+            <div className="settings-label">快捷便签快捷键</div>
             <div style={{ display: "flex", gap: 8 }}>
               <input
-                className="text-input"
+                className={`text-input shortcut-input${recording ? " recording" : ""}`}
                 style={{ flex: 1 }}
-                value={shortcutDraft}
-                placeholder="如 Ctrl+Space（留空则关闭）"
+                value={recording ? recordingHint : shortcutDraft}
+                placeholder={recording ? "按下组合键…" : "点击后按下快捷键"}
+                readOnly
                 spellCheck={false}
-                onChange={(e) => setShortcutDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void applyShortcut();
+                onFocus={() => {
+                  setRecording(true);
+                  setRecordingHint("");
+                }}
+                onBlur={() => {
+                  setRecording(false);
+                  setRecordingHint("");
+                }}
+                onKeyDown={handleShortcutKeyDown}
+                onKeyUp={(event) => {
+                  if (MODIFIER_KEYS.includes(event.key) && modifierLabels(event.nativeEvent).length === 0) {
+                    setRecordingHint("");
+                  }
                 }}
               />
               <button
@@ -218,20 +252,10 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
                 应用
               </button>
             </div>
-            <div className="settings-desc">
-              写法示例：Ctrl+Space、Ctrl+Alt+K、Ctrl+Shift+F1。至少包含一个 Ctrl / Alt / Win 修饰键。
-              若快捷键被其他程序占用，会提示注册失败。
-            </div>
           </div>
 
           <div className="switch-row">
-            <div>
-              <div className="settings-label">关闭主窗口时最小化到托盘</div>
-              <div className="settings-desc">
-                默认开启：点关闭后应用继续在后台运行，全局快捷键随时可用，从托盘菜单「退出」才会真正结束。
-                关闭此项后，点关闭按钮会直接退出。
-              </div>
-            </div>
+            <div className="settings-label">关闭时最小化到托盘</div>
             <button
               className={`switch${settings.closeToTray ? " on" : ""}`}
               role="switch"
@@ -239,10 +263,6 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
               onClick={() => void onUpdate({ closeToTray: !settings.closeToTray })}
               title="切换"
             />
-          </div>
-
-          <div className="settings-desc">
-            便签与图片都保存在本机存储位置，不联网、不上传。修改会立即生效。
           </div>
         </div>
         <div className="modal-footer">
