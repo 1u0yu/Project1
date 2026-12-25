@@ -787,17 +787,12 @@ export default function BoardWorkspace(props: BoardWorkspaceProps) {
           </button>
         </div>
 
-        {/* 底部提示 */}
-        <div className="board-hint">
-          <IconBoard size={13} />
-          <span>
-            {mergeSource
-              ? "点击要合并到的目标卡片 · Esc 取消"
-              : linkFrom
-                ? "拖到另一张卡片上松开即可连线 · Esc 取消"
-                : "拖动卡片到另一张卡片上 → 吸附为子节点 · 双击编辑 · 拖卡片右上「＋」自由连线 · 双击连线删除"}
-          </span>
-        </div>
+        {(mergeSource || linkFrom) && (
+          <div className="board-hint">
+            <IconBoard size={13} />
+            <span>{mergeSource ? "点击要合并到的目标卡片 · Esc 取消" : "拖到另一张卡片上松开即可连线 · Esc 取消"}</span>
+          </div>
+        )}
 
         {loaded && notes.length === 0 && (
           <div className="board-empty">
