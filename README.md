@@ -213,6 +213,7 @@ sujian/
 - [Achilng/floral-notepaper](https://github.com/Achilng/floral-notepaper)（花笺）—— 本项目的灵感来源，借鉴了其技术路线与视觉气质，未复制其代码。
 - [themiskang/margin-study](https://github.com/themiskang/margin-study)（MarginStudy）—— 脑图与卡片化整理思路的参考之一，同样未复制其代码。
 - [Tauri](https://tauri.app/)、[React](https://react.dev/)、[CodeMirror](https://codemirror.net/)、[remark](https://github.com/remarkjs)、[Vite](https://vite.dev/) 等优秀的开源项目。
+- 开发过程中使用了 AI 编程助手辅助（DeepSeek V4.1 Flash 1214），代码均经人工审阅与测试。
 
 ## License
 
