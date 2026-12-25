@@ -4,11 +4,7 @@
 
 ## [Unreleased]
 
-### Changed
-- 设置面板精简：移除主题色、存储位置、快捷键、最小化到托盘下的冗长说明文字；快捷键输入改为直接按下组合键录制（点击输入框后按下如 `Ctrl+Alt+K` 即填入，Esc 退出录制，Backspace / Delete 清空），新增 `src/features/settings/shortcut.ts` 与 `tests/unit/shortcut.test.ts`
-- 脑图卡片连线把手：由被卡片裁剪的圆形「＋」改为悬停 / 选中时从卡片右侧滑出的蓝色半圆按钮，修复「＋」只显示一半的问题；移除画布底部常驻的玩法说明文字
-
-## [0.1.0] - 2026-12-23
+## [0.1.0] - 2026-12-25
 
 ### Added
 - 主题色切换：设置 → 外观新增「主题色」，内置海蓝（新默认）、紫藤、青碧、莓红、琥珀、松绿（原色）六套强调色；每套分别适配浅色 / 深色（强调色、悬停色、柔底与选中行底色），设置面板以色点 + 名称展示；`settings.json` 新增 `accent` 字段（旧配置缺省回落 `blue`，非法值规整为 `blue`），所有窗口通过 `settings-changed` 同步；`index.html` 首帧脚本从 localStorage 读取 `data-accent` 避免闪烁；新增 `tests/unit/theme.test.ts`
@@ -52,6 +48,8 @@
   - Rust 存储层单元测试 20 项、前端单元测试 38 项
 
 ### Changed
+- 设置面板精简：移除主题色、存储位置、快捷键、最小化到托盘下的冗长说明文字；快捷键输入改为直接按下组合键录制（点击输入框后按下如 `Ctrl+Alt+K` 即填入，Esc 退出录制，Backspace / Delete 清空），新增 `src/features/settings/shortcut.ts` 与 `tests/unit/shortcut.test.ts`
+- 脑图卡片连线把手：由被卡片裁剪的圆形「＋」改为悬停 / 选中时从卡片右侧滑出的蓝色半圆按钮，修复「＋」只显示一半的问题；移除画布底部常驻的玩法说明文字
 - 打包分发：`tauri.conf.json` 增加 `bundle.windows.webviewInstallMode = embedBootstrapper`，NSIS 安装包自动检测并引导安装 WebView2；`output/` 下提供 `Sujian_0.1.0_x64-setup.exe` 安装包与 `Sujian-0.1.0-win-x64-portable.zip` 免安装版
 
 - 编辑态改为即时预览编辑器（CodeMirror 6）：图片在未聚焦时直接渲染为「图片 + 路径」（Typora 式），光标移入后恢复原始 Markdown 编辑；编辑器与预览分别懒加载，主包体保持轻量
