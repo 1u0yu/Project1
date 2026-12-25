@@ -53,7 +53,7 @@ jobs:
         run: npm ci
 
       - name: 使用 tauri-action 构建并创建 Release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
