@@ -1493,6 +1493,16 @@ button:focus-visible {
   opacity: 0.5;
   cursor: default;
 }
+.backup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.backup-actions .btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
 
 /* ============ 分组（侧栏 + 编辑区 + 右键菜单） ============ */
 .sidebar-section-title {

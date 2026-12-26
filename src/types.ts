@@ -47,8 +47,40 @@ export interface Settings {
   accent: AccentOption;
   shortcut: string;
   closeToTray: boolean;
+  /** 启动时是否自动生成整库备份（每天最多一次，保留最近 5 份） */
+  autoBackup: boolean;
   /** 自定义数据目录；undefined/null 表示使用默认目录 */
   dataDir?: string | null;
+}
+
+/** 整库备份清单（备份 zip 内的 manifest.json）。 */
+export interface BackupManifest {
+  format: string;
+  version: number;
+  appVersion: string;
+  createdAt: number;
+  noteCount: number;
+  imageCount: number;
+}
+
+export interface BackupInfo {
+  path: string;
+  noteCount: number;
+  imageCount: number;
+  totalBytes: number;
+  createdAt: number;
+}
+
+export interface RestoreInfo {
+  noteCount: number;
+  imageCount: number;
+  /** 恢复前旧数据的安全快照目录；旧数据为空时为 null */
+  snapshotPath: string | null;
+  restoredAt: number;
+  /** 备份内是否包含设置文件 */
+  hasSettings: boolean;
+  /** 恢复后无法解析、被移入 corrupt/ 的便签文件名 */
+  quarantined: string[];
 }
 
 export type ChangedKind = "created" | "saved" | "deleted";

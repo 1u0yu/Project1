@@ -38,8 +38,10 @@ fn is_internal_entry(name: &str) -> bool {
     name == crate::settings::SETTINGS_FILE
         || name == TRASH_DIR
         || name == CORRUPT_DIR
+        || name == crate::backup::BACKUP_DIR
         || name.starts_with(".sujian-migration-")
         || name.starts_with(".sujian-backup-")
+        || name.starts_with(".sujian-restore-")
 }
 
 /// 把数据目录从 `from` 迁移到 `to`（notes、assets、board、groups 等），并尽量做到中断安全：
@@ -1736,6 +1738,14 @@ mod tests {
         fs::write(from.join(TRASH_DIR).join("old"), "trash").unwrap();
         fs::create_dir_all(from.join(CORRUPT_DIR)).unwrap();
         fs::write(from.join(CORRUPT_DIR).join("old"), "corrupt").unwrap();
+        fs::create_dir_all(from.join(crate::backup::BACKUP_DIR).join("auto")).unwrap();
+        fs::write(
+            from.join(crate::backup::BACKUP_DIR)
+                .join("auto")
+                .join("auto-old.zip"),
+            "old-backup",
+        )
+        .unwrap();
         fs::write(
             from.join(crate::settings::SETTINGS_FILE),
             r#"{"source":true}"#,
@@ -1789,9 +1799,10 @@ mod tests {
             fs::read_to_string(to.join(crate::settings::SETTINGS_FILE)).unwrap(),
             r#"{"target":true}"#
         );
-        // 回收站 / 损坏隔离区 / 临时目录不随迁移复制
+        // 回收站 / 损坏隔离区 / 备份 / 临时目录不随迁移复制
         assert!(!to.join(TRASH_DIR).exists());
         assert!(!to.join(CORRUPT_DIR).exists());
+        assert!(!to.join(crate::backup::BACKUP_DIR).exists());
         let leftovers: Vec<_> = fs::read_dir(&to)
             .unwrap()
             .filter_map(|e| e.ok())

@@ -39,6 +39,7 @@
 - **深色模式**：浅色 / 深色 / 跟随系统
 - **主题色**：设置 → 外观提供海蓝（默认）、紫藤、青碧、莓红、琥珀、松绿（原色）六套强调色，每套分别适配浅色 / 深色，并同步到主窗口、快捷便签、磁贴与脑图
 - **导入导出**：导入 `.md` 自动拷贝同目录引用的图片；导出 `.md` 时把引用图片拷到 `<文件名>_assets/` 并重写链接
+- **整库备份与恢复**：设置 → 备份与恢复可把全部便签、图片、分组、脑图、磁贴布局与外观设置导出为单个 `.zip`；恢复前先校验清单、条目路径与解压体积，再把当前数据自动快照到 `backups/pre-restore-*` 后整体换入（任一步失败自动回滚），恢复后自动隔离损坏便签并保留当前存储位置与可用快捷键；支持每日自动备份（启动时距上次超过 24 小时才生成，`backups/auto` 保留最近 5 份）
 - **分组**：侧栏「分组」区可按主题拆分便签；不同分组有独立便签列表与独立脑图（`groups.json` + `boards/<groupId>.json`），右键分组可重命名/删除，右键便签可移动到分组
 - **拖到桌面**：按住便签列表卡片（或在脑图里拖动卡片）拖出应用窗口松手，即在鼠标位置生成桌面磁贴（也可右键「固定到桌面磁贴」）
 - **脑图式自由组合**：主窗口标题栏中间可在「便签｜脑图」间切换；脑图模块按需懒加载（独立 chunk）
@@ -134,10 +135,11 @@ cargo fmt --check
 ├── assets/<便签id>/        该便签的图片（uuid 命名）
 ├── trash/<时间戳>-<短id>/  回收站：note.json 与被删除的 assets/（可在侧栏底部恢复或清空）
 ├── corrupt/                启动时隔离的损坏便签文件（原样保留，供手工排查）
+├── backups/                备份文件夹：auto/ 为每日自动备份，pre-restore-* 为恢复前的安全快照
 ├── board.json              未分组的脑图拓扑索引（节点坐标 / parentId / collapsed / edges / pinned / 视口）
 ├── boards/<groupId>.json   各分组的脑图拓扑索引
 ├── groups.json             分组信息（id、名称、创建时间）
-├── settings.json           主题、主题色（accent）、快捷键、关闭到托盘等
+├── settings.json           主题、主题色（accent）、快捷键、关闭到托盘、自动备份等
 └── tiles.json              磁贴窗口的位置与大小（迷你树磁贴为 "tree" 键）
 ```
 
@@ -161,6 +163,7 @@ sujian/
 │   │   ├── markdown/          预览渲染、图片路径解析
 │   │   ├── board/             脑图画布（懒加载）：layout 纯计算、BoardWorkspace、EdgeLayer、BoardCard、EditorOverlay、useBoardState、useViewport、api、types、board.css
 │   │   ├── groups/            分组命令封装
+│   │   ├── backup/            整库备份导出/恢复命令封装与文件名/大小格式化工具
 │   │   └── settings/          主题、主题色、设置状态，以及窗口落盘握手（flushRegistry）
 │   └── styles/global.css      主题变量与全部样式（原生 CSS）
 ├── src-tauri/                 后端（Tauri 约定目录）
@@ -170,6 +173,7 @@ sujian/
 │       ├── main.rs / lib.rs   入口、状态、命令注册
 │       ├── store.rs           便签/图片/回收站/导入导出/合并/迁移（不依赖 Tauri，可单测）
 │       ├── atomic.rs          原子写盘（临时文件 + fsync + rename）
+│       ├── backup.rs          整库备份导出、校验恢复（安全快照 + 回滚）与每日自动备份（可单测）
 │       ├── board.rs           脑图拓扑索引 board.json / boards/<group>.json 读写与清理/合并逻辑（可单测）
 │       ├── groups.rs          分组元数据 groups.json
 │       ├── settings.rs        设置与磁贴布局持久化
@@ -229,6 +233,7 @@ sujian/
 - Groups, each with its own notes list and free-form mind-map board (drag cards to nest, free links, merge)
 - Dark mode, six accent colors, tags and full-text search, import/export `.md` with images
 - Reliable storage: atomic writes, save conflict detection, trash bin, corrupt-file isolation
+- Full-library zip backup and restore (validated, auto-snapshotted before replacing, rollback on failure) with optional daily auto-backup
 
 Downloads are available in the repository's [Releases](https://github.com/1u0yu/Sujian-notebook/releases) page. See the [Chinese README](#素笺-sujian) above for build instructions, shortcuts and data paths.
 

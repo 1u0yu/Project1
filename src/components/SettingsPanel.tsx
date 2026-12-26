@@ -1,11 +1,15 @@
 import { useEffect, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import type { Settings, ThemeOption } from "../types";
-import { getDataDir, getDefaultDataDir } from "../features/notes/api";
+import type { BackupManifest, Settings, ThemeOption } from "../types";
+import { errorMessage, getDataDir, getDefaultDataDir } from "../features/notes/api";
+import { exportBackup, getBackupDir, inspectBackup, restoreBackup } from "../features/backup/api";
+import { defaultBackupFileName, formatBackupSize } from "../features/backup/backupUtils";
 import { ACCENT_OPTIONS, resolveAccent } from "../features/settings/theme";
 import { eventToShortcut, MODIFIER_KEYS, modifierLabels } from "../features/settings/shortcut";
+import { ConfirmDialog } from "./Dialog";
+import { useToast } from "./Toast";
 import { IconCheck, IconClose, IconMonitor, IconMoon, IconSettings, IconSun } from "./Icons";
 
 interface SettingsPanelProps {
@@ -28,6 +32,10 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
   const [currentDir, setCurrentDir] = useState("");
   const [defaultDir, setDefaultDir] = useState("");
   const [dirBusy, setDirBusy] = useState(false);
+  const [backupDir, setBackupDir] = useState("");
+  const [backupBusy, setBackupBusy] = useState<"export" | "restore" | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<{ path: string; manifest: BackupManifest } | null>(null);
+  const toast = useToast();
 
   useEffect(() => {
     setShortcutDraft(settings?.shortcut ?? "");
@@ -37,10 +45,11 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
     let cancelled = false;
     void (async () => {
       try {
-        const [cur, def] = await Promise.all([getDataDir(), getDefaultDataDir()]);
+        const [cur, def, bak] = await Promise.all([getDataDir(), getDefaultDataDir(), getBackupDir()]);
         if (!cancelled) {
           setCurrentDir(cur);
           setDefaultDir(def);
+          setBackupDir(bak);
         }
       } catch {
         // 忽略
@@ -54,13 +63,14 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (pendingRestore) return;
       const target = event.target as HTMLElement | null;
       if (target?.classList.contains("shortcut-input")) return;
       onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, pendingRestore]);
 
   if (!settings) return null;
 
@@ -137,6 +147,71 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
   function revealDir() {
     if (!currentDir) return;
     void revealItemInDir(currentDir).catch(() => {});
+  }
+
+  async function handleExportBackup() {
+    if (backupBusy) return;
+    try {
+      const selected = await saveDialog({
+        title: "导出整库备份",
+        defaultPath: defaultBackupFileName(),
+        filters: [{ name: "素笺备份 (*.zip)", extensions: ["zip"] }],
+      });
+      if (typeof selected !== "string" || !selected) return;
+      const dest = selected.toLowerCase().endsWith(".zip") ? selected : `${selected}.zip`;
+      setBackupBusy("export");
+      try {
+        const info = await exportBackup(dest);
+        toast.show(
+          `已导出备份：${info.noteCount} 条便签、${info.imageCount} 张图片（${formatBackupSize(info.totalBytes)}）`,
+        );
+      } finally {
+        setBackupBusy(null);
+      }
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  }
+
+  async function handleChooseRestore() {
+    if (backupBusy) return;
+    try {
+      const selected = await openDialog({
+        title: "选择要恢复的备份文件",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "素笺备份 (*.zip)", extensions: ["zip"] }],
+      });
+      if (typeof selected !== "string" || !selected) return;
+      setBackupBusy("restore");
+      try {
+        const manifest = await inspectBackup(selected);
+        setPendingRestore({ path: selected, manifest });
+      } finally {
+        setBackupBusy(null);
+      }
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  }
+
+  async function handleConfirmRestore() {
+    const target = pendingRestore;
+    if (!target || backupBusy) return;
+    setPendingRestore(null);
+    setBackupBusy("restore");
+    try {
+      const info = await restoreBackup(target.path);
+      const base = `已从备份恢复 ${info.noteCount} 条便签、${info.imageCount} 张图片`;
+      toast.show(info.snapshotPath ? `${base}，旧数据已保存到 backups 文件夹` : base);
+      if (info.quarantined.length > 0) {
+        toast.error(`有 ${info.quarantined.length} 个无法读取的便签文件已移入 corrupt 文件夹`);
+      }
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBackupBusy(null);
+    }
   }
 
   return (
@@ -220,6 +295,50 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
           </div>
 
           <div className="settings-field">
+            <div className="settings-label">备份与恢复</div>
+            <div className="settings-desc">
+              整库备份包含全部便签、图片、分组、脑图与磁贴布局。恢复会替换当前全部数据，替换前会先把当前数据保存到 backups 文件夹作为安全快照。
+            </div>
+            <div className="backup-actions">
+              <button className="btn" onClick={() => void handleExportBackup()} disabled={backupBusy !== null}>
+                {backupBusy === "export" ? "导出中…" : "导出备份…"}
+              </button>
+              <button className="btn" onClick={() => void handleChooseRestore()} disabled={backupBusy !== null}>
+                {backupBusy === "restore" ? "恢复中…" : "从备份恢复…"}
+              </button>
+              <button
+                className="btn"
+                onClick={() => backupDir && void revealItemInDir(backupDir).catch(() => {})}
+                disabled={!backupDir}
+                title="在文件管理器中打开备份文件夹"
+              >
+                打开备份文件夹
+              </button>
+            </div>
+            {backupDir && (
+              <div className="dir-path" title={backupDir}>
+                {backupDir}
+              </div>
+            )}
+          </div>
+
+          <div className="switch-row">
+            <div>
+              <div className="settings-label">每日自动备份</div>
+              <div className="settings-desc">
+                启动时若距上次自动备份超过 24 小时，自动在 backups/auto 生成整库备份，保留最近 5 份
+              </div>
+            </div>
+            <button
+              className={`switch${settings.autoBackup ? " on" : ""}`}
+              role="switch"
+              aria-checked={settings.autoBackup}
+              onClick={() => void onUpdate({ autoBackup: !settings.autoBackup })}
+              title="切换"
+            />
+          </div>
+
+          <div className="settings-field">
             <div className="settings-label">快捷便签快捷键</div>
             <div style={{ display: "flex", gap: 8 }}>
               <input
@@ -271,6 +390,16 @@ export function SettingsPanel({ settings, onUpdate, onClose }: SettingsPanelProp
           </button>
         </div>
       </div>
+      {pendingRestore && (
+        <ConfirmDialog
+          title="恢复整库备份"
+          message={`将用该备份（${new Date(pendingRestore.manifest.createdAt).toLocaleString("zh-CN", { hour12: false })} 导出，含 ${pendingRestore.manifest.noteCount} 条便签、${pendingRestore.manifest.imageCount} 张图片）替换当前全部数据。当前数据会先自动保存到 backups 文件夹作为安全快照，确定继续吗？`}
+          confirmText="恢复备份"
+          danger
+          onConfirm={() => void handleConfirmRestore()}
+          onCancel={() => setPendingRestore(null)}
+        />
+      )}
     </div>
   );
 }

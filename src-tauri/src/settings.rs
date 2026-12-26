@@ -45,6 +45,9 @@ pub struct Settings {
     /// 自定义数据目录；None 或空字符串表示使用默认应用数据目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
+    /// 启动时是否自动生成整库备份（距上次超过 24 小时才生成，保留最近 5 份）。
+    #[serde(default = "default_true")]
+    pub auto_backup: bool,
 }
 
 impl Default for Settings {
@@ -55,6 +58,7 @@ impl Default for Settings {
             shortcut: default_shortcut(),
             close_to_tray: true,
             data_dir: None,
+            auto_backup: true,
         }
     }
 }
@@ -79,6 +83,7 @@ impl Settings {
             shortcut: self.shortcut.trim().to_string(),
             close_to_tray: self.close_to_tray,
             data_dir,
+            auto_backup: self.auto_backup,
         }
     }
 }
@@ -163,6 +168,7 @@ mod tests {
         assert_eq!(settings.accent, "blue");
         assert_eq!(settings.shortcut, "Ctrl+Space");
         assert!(settings.close_to_tray);
+        assert!(settings.auto_backup);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -177,6 +183,7 @@ mod tests {
                 shortcut: "  Alt+Space ".into(),
                 close_to_tray: false,
                 data_dir: Some("  ".into()),
+                auto_backup: false,
             },
         )
         .unwrap();
@@ -185,6 +192,7 @@ mod tests {
         assert_eq!(saved.shortcut, "Alt+Space");
         assert!(!saved.close_to_tray);
         assert_eq!(saved.data_dir, None);
+        assert!(!saved.auto_backup);
         assert_eq!(load_settings(&dir), saved);
         fs::remove_dir_all(dir).ok();
     }
@@ -198,6 +206,7 @@ mod tests {
         assert_eq!(settings.accent, "blue");
         assert_eq!(settings.shortcut, "Ctrl+Space");
         assert!(settings.close_to_tray);
+        assert!(settings.auto_backup);
         fs::remove_dir_all(dir).ok();
     }
 

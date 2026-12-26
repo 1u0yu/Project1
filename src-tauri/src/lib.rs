@@ -1,6 +1,7 @@
 //! 素笺后端入口：状态管理、Tauri 命令、插件与事件。
 
 mod atomic;
+mod backup;
 mod board;
 mod desktop;
 mod error;
@@ -908,6 +909,123 @@ fn tree_tile_get(state: State<AppState>) -> Result<Option<TreeTileState>, AppErr
     Ok(best)
 }
 
+// ---------- 整库备份与恢复命令 ----------
+
+/// 导出整库 zip 备份。先让所有窗口落盘，避免备份到未保存的最新内容。
+#[tauri::command]
+async fn backup_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<backup::BackupInfo, AppError> {
+    if !flush_all_windows(&app).await {
+        return Err(AppError::new(
+            "backup",
+            "有窗口的内容未能保存，已取消导出，请稍后重试。",
+        ));
+    }
+    let data_dir = state.current_data_dir()?;
+    let settings = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .map_err(|_| AppError::new("state", "设置状态锁失效"))?;
+    let dest = PathBuf::from(dest_path);
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        backup::export_backup(&data_dir, &dest, &settings, &version)
+    })
+    .await
+    .map_err(|err| AppError::new("backup", format!("导出任务失败：{err}")))?
+}
+
+/// 读取备份清单，供恢复前确认展示。
+#[tauri::command]
+fn backup_inspect(archive_path: String) -> Result<backup::BackupManifest, AppError> {
+    backup::inspect_backup(&PathBuf::from(archive_path))
+}
+
+/// 数据目录下的备份文件夹（自动备份与恢复前快照都存放在这里）。
+#[tauri::command]
+fn backup_dir(state: State<AppState>) -> Result<String, AppError> {
+    let dir = backup::backup_root(&state.current_data_dir()?);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// 从 zip 备份恢复整库：先落盘并校验解压，再把当前数据移入安全快照后整体换入。
+#[tauri::command]
+async fn backup_restore(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    archive_path: String,
+) -> Result<backup::RestoreInfo, AppError> {
+    if !flush_all_windows(&app).await {
+        return Err(AppError::new(
+            "backup",
+            "有窗口的内容未能保存，已取消恢复，请稍后重试。",
+        ));
+    }
+    let data_dir = state.current_data_dir()?;
+    let archive = PathBuf::from(archive_path);
+    let mut info =
+        tauri::async_runtime::spawn_blocking(move || backup::restore_backup(&data_dir, &archive))
+            .await
+            .map_err(|err| AppError::new("backup", format!("恢复任务失败：{err}")))??;
+
+    let data_dir = state.current_data_dir()?;
+    let store = NoteStore::new(&data_dir);
+    let quarantined = store.quarantine_corrupt();
+    let boards = load_all_boards(&data_dir, &store);
+    {
+        let mut guard = state
+            .store
+            .lock()
+            .map_err(|_| AppError::new("state", "存储状态锁失效"))?;
+        *guard = store;
+    }
+    if let Ok(mut guard) = state.boards.lock() {
+        *guard = boards;
+    }
+    if let Ok(mut health) = state.health.lock() {
+        health.corrupt_files = quarantined.clone();
+    }
+    info.quarantined = quarantined;
+
+    // 应用备份里的设置（若有）：保留当前存储位置；快捷键注册失败则沿用当前快捷键
+    let current_settings = state.settings.lock().map(|s| s.clone()).ok();
+    if info.has_settings {
+        if let Some(current) = current_settings {
+            let mut restored = settings::load_settings(&data_dir);
+            restored.data_dir = current.data_dir.clone();
+            if restored.shortcut != current.shortcut
+                && desktop::apply_shortcut(&app, &restored.shortcut).is_err()
+            {
+                let _ = desktop::apply_shortcut(&app, &current.shortcut);
+                restored.shortcut = current.shortcut.clone();
+            }
+            match settings::save_settings(&state.default_data_dir, &restored) {
+                Ok(saved) => {
+                    if let Ok(mut guard) = state.settings.lock() {
+                        *guard = saved.clone();
+                    }
+                    let _ = app.emit("settings-changed", &saved);
+                }
+                Err(err) => eprintln!("恢复备份后保存设置失败：{}", err.message),
+            }
+        }
+    }
+
+    if app.get_webview_window("tile-tree").is_some() {
+        desktop::close_tree_tile(&app);
+    }
+    let _ = app.emit("groups-changed", ());
+    let _ = app.emit("board-changed", "restore");
+    // 与切换数据目录一致：主窗口重置并重新加载，快捷便签/磁贴关闭以免把旧便签写回
+    let _ = app.emit("data-dir-changed", data_dir.to_string_lossy().to_string());
+    Ok(info)
+}
+
 #[tauri::command]
 fn quit_now(app: AppHandle) {
     app.exit(0);
@@ -978,12 +1096,31 @@ pub fn run() {
                 default_data_dir,
                 data_dir: Mutex::new(data_dir.clone()),
                 store: Mutex::new(store_for_board),
-                settings: Mutex::new(loaded_settings),
+                settings: Mutex::new(loaded_settings.clone()),
                 tile_save_last: Mutex::new(HashMap::new()),
                 boards: Mutex::new(initial_boards),
                 health: Mutex::new(DataHealth { corrupt_files }),
                 flushes: Mutex::new(HashMap::new()),
             });
+
+            // 自动备份：后台线程执行，距上次自动备份超过 24 小时才生成，不阻塞启动
+            if loaded_settings.auto_backup {
+                let handle = app.handle().clone();
+                let backup_data_dir = data_dir.clone();
+                std::thread::spawn(move || {
+                    let settings = handle
+                        .state::<AppState>()
+                        .settings
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    let _ = backup::run_auto_backup(
+                        &backup_data_dir,
+                        &settings,
+                        env!("CARGO_PKG_VERSION"),
+                    );
+                });
+            }
 
             desktop::setup(app)?;
             Ok(())
@@ -1028,6 +1165,10 @@ pub fn run() {
             focus_note_in_board,
             open_board_view,
             board_set_collapsed,
+            backup_export,
+            backup_inspect,
+            backup_restore,
+            backup_dir,
             quit_now,
         ])
         .run(tauri::generate_context!())
